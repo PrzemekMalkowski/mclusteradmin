@@ -7,7 +7,7 @@
 [![MongoDB](https://img.shields.io/badge/MongoDB-4.2%2B-00ED64?logo=mongodb)](https://www.mongodb.com/)
 
 MClusterAdmin is a zero-dependency, self-hosted MongoDB administration interface written in Go.  
-Connect to any standalone instance, replica set, or sharded cluster with a single URI and get an instant overview of your cluster health, operations, data distribution, users, and more — all through a clean dark-mode UI.  
+Connect to any standalone instance, replica set, or sharded cluster with a single URI and get an instant overview of your cluster health, operations, data distribution, users, and more — all through a clean UI with dark and light modes.  
 The tool is very lightweight in terms of resource requirements and size (binary around 16MB), so should be ideal as a **sidecar container** to your MongoDB cluster deployment.  
 No need for any agents, or SSH access, MClusterAdmin connects directly to all MongoDB instances it is able to find through the router (mongos) or replica set member connection string.  
 It is meant to fill the gap in DBA-oriented GUI tools, focused on replication, sharding and general quick cluster overview and simple administrative operations.   
@@ -65,11 +65,15 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 
 ## ✨ Features
 
+### Overview
+| Feature | Description |
+|---------|-------------|
+| **Cluster Topology** | The cluster drawn along the way the data takes: applications (by `appName` or driver), routers, primaries, and the secondaries with their sync sources, including chained ones. Lines show requests, replication with its lag, cluster metadata and search queries, and are as thick as the traffic measured on them. Click a node for its details; auto-refresh is optional |
+
 ### Replica Set
 | Feature | Description |
 |---------|-------------|
 | **RS Status** | Member states, health, uptime, sync sources, election term |
-| **Cluster Diagram** | Visual topology map with per-node version, priority, lag, and one-click navigation |
 | **RS Configuration** | Visual config graph, priority bars, vote map, timing settings, write concern |
 
 ### Sharded Cluster
@@ -88,6 +92,7 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 | **Host Info** | CPU, cores, RAM, OS, open-file limits, NUMA state |
 | **Network Compression** | Per-compressor (snappy/zstd/zlib) bytes-in/out with utilisation bars |
 | **WiredTiger Stats** | Full WiredTiger, tcmalloc, and memory section from `serverStatus` |
+| **Memory** | Where a server's resident memory goes, from `serverStatus`: WiredTiger cache, other allocations, memory tcmalloc keeps free, and the rest, with warnings and optional auto-refresh. On MongoDB 8.0+ it can switch on tcmalloc heap profiling (`heapProfilingSampleIntervalBytes`) and shows which part of the server holds the sampled memory, with call stacks and the change over time. `mongot` instances are in the selector too: Java heap and garbage collection, memory outside the heap, page faults, and what the vector indexes need compared with what the heap leaves free. The process’s resident memory is shown when `mongot` reports it (1.80 does, 1.70 does not) |
 | **Flow Control** | Enable/disable flow control and set target lag per mongod |
 | **Live Traffic Monitor** | Real-time, multi-host charts for op counters (inserts/queries/updates/deletes/commands/getmores), connections, network throughput, resident memory, and lock queue depth — configurable polling interval (1–30 s) and rolling time window (5 min – 4 h); uses the lightweight `/api/server/metrics` endpoint so each poll fetches only the requested `serverStatus` sections (~2–4 KB instead of ~300–500 KB); data stays in browser memory only |
 | **Current Ops** | Live operation list with runtime, plan summary, lock wait, app name — expand any row for full command and metadata |
@@ -99,8 +104,16 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 | Feature | Description |
 |---------|-------------|
 | **Collection Stats** | Count, data size, storage size, index size, shard key — across all collections in a DB |
-| **Index Management** | List indexes with usage counters, sizes, TTL, hidden/partial/sparse flags; drop indexes (shard-key index protection) |
+| **Index Management** | List indexes with usage counters, sizes, TTL, hidden/partial/sparse flags; drop indexes (shard-key index protection). Search and vector search indexes of the collection are listed too |
+| **Search (mongot)** | [Percona Search for MongoDB](https://docs.percona.com/percona-search-for-mongodb/): each `mongot` with its version, health, Java heap, disk, CPU, `$search` / `$vectorSearch` counts and latency, and the nodes that use it; all search and vector search indexes with status per `mongot`, documents, size, indexing lag and queries. Create, edit and drop search indexes |
 | **Oplog Stats** | Oplog size, usage %, document count, average entry size, retention window with a `tFirst → tLast` coverage timeline, average write rate (MB/h) and projected retention at capacity, per-member applied optime and replication lag, plus an on-demand per-collection write-volume breakdown of the recent oplog |
+
+### Sharing
+| Feature | Description |
+|---------|-------------|
+| **HTML Export** | **⬇ Export** saves the selected views, for the selected instances and databases, as one self-contained HTML file that opens offline in any browser, with expandable JSON, logs and slow queries. Live Traffic is not included. Oplog write statistics per collection can be added; this is off by default because it scans the recent oplog of every replica set. The data in the file is compressed with zstd: level 1 by default, other levels or none can be picked in the dialog. Connection passwords are removed; host, database and user names are kept, and logs, slow queries and current operations can contain values from your data — review the file before sharing it |
+| **Report Mode** | `mca --report` writes everything about a cluster to one HTML file without starting the web UI, see [Report mode](#report-mode) |
+| **Styles** | Light and dark mode, and a choice of two styles in the header: *Classic*, the default, and *Console*, which is denser, has no icons and uses color the way a code editor does: by role and kind of value, with amber and red kept for warnings and problems. HTML exports keep the style they were made in |
 
 ### Security
 | Feature | Description |
@@ -151,6 +164,50 @@ go build -o mca .
 
 Open your browser at `http://localhost:8787` (or `https://localhost:8787` if TLS is enabled).
 
+### Report mode
+
+```bash
+# Everything about the cluster into mclusteradmin-<host>-<time>.html
+MONGODB_URI='mongodb://madmin-ro:secret@mongos1:27017/?authSource=admin' ./mca --report
+
+# With the file name, and the writes of the last 10 minutes of the oplog
+./mca --report --uri 'mongodb://localhost:27017/' --output report.html --oplog-minutes 10
+
+# From a container, over standard output
+docker run --rm -e MONGODB_URI mclusteradmin --report --output - > report.html
+```
+
+`--report` collects the data of all views for every instance, database and collection, writes one self-contained HTML file, and exits; no web UI is started, and nothing is changed on the cluster. The file opens offline in any browser and offers both styles, light and dark. The exit code is 0 once the file is written.
+
+In sharded clusters the shards are asked directly, and they have users of their own. Where a shard or the config servers refuse the login, or the user may not read the replica set status there, the report asks for another one before it collects anything:
+
+```
+shard sh02: The login was refused.
+  User name there (Enter to leave it out): admin
+  Password:
+  Signed in to shard sh02
+```
+
+`=` as the user name repeats the login that worked for the last shard. As in the web UI, these users have to be in the `admin` database of the shard. Nothing is asked when standard input or standard error is not a terminal, as in a cron job, or with `< /dev/null`; a container needs `docker run -it`, and the file in a mounted directory instead of on standard output.
+
+A shard left out, a node that is down or a missing privilege does not stop the report. It is then marked *Incomplete*, the views without that data say what is missing and why, and the *Missing Parts* page lists all of it, down to single failed requests. The missing parts are also printed at the end.
+
+- The `madmin-ro` user [below](#recommended-madmin-ro-user--read-only--monitoring-only) is enough for all views except Users & Roles.
+- A connection string given in `--uri` is visible to other users of the host in the process list; one in `MONGODB_URI` is not.
+- Host and user names, queries with their values, and log lines are in the file. Look through it before sharing it. It is created readable by its owner only.
+- [Passwords are left out](#passwords-in-reports-and-exports).
+- Live Traffic is not included, nor are the system databases `config` and `local`.
+
+### Passwords in reports and exports
+
+Passwords are taken out of the data before it goes into a report or an HTML export. These are replaced by `********`, or removed:
+
+- the passwords of the connection and of the shards, wherever they occur, also URL-encoded or escaped; a report is checked for them once more before it is written, and not written if one is found
+- the credentials in any connection string or URL (`scheme://user:password@host`), and TLS key passwords in connection options
+- in queries, documents and log lines, the values of fields and command-line options that hold a password by their name: those with `password`, `passwd`, `pwd`, `passphrase`, `secret`, `credential`, `api_key`, `private_key`, `access_token` and the like in it
+
+What cannot be recognized is a password of your application in a field with another name, such as `{code: "hunter2"}`. A connection password that may be an ordinary word, such as `admin` (under 8 characters, or under 12 with only letters or no letters), is removed only where something marks it as a password, since the same text may be a database or user name; a report says so when that text occurs in it.
+
 ### Command-line flags
 
 | Flag | Default | Description |
@@ -161,6 +218,11 @@ Open your browser at `http://localhost:8787` (or `https://localhost:8787` if TLS
 | `--key` | `mca.key` | Path to TLS private key file |
 | `--debug` | `false` | Enable server-side debug logging |
 | `--view-only` | `false` | Disable all write/mutating operations — destructive UI controls are hidden and the API returns `403` for any write attempt |
+| `--report` | `false` | Write everything about a cluster to an HTML file instead of starting the web UI |
+| `--uri` | `$MONGODB_URI` | With `--report`: connection string of the cluster |
+| `--output` | `mclusteradmin-<host>-<time>.html` | With `--report`: file to write, `-` for standard output |
+| `--oplog-minutes` | `0` | With `--report`: also analyze the writes of the last minutes in the oplog of every replica set, which reads that part of it |
+| `--zstd-level` | `1` | With `--report`: compression level of the data, 1–22 |
 | `--version` | — | Print version and exit |
 
 ---
@@ -180,6 +242,7 @@ mongodb+srv://username:password@cluster.example.mongodb.net/
 - For **sharded clusters**, connect to a **mongos** router — MClusterAdmin will automatically discover all shards and the config server.
 - For **replica sets**, connect to any member; MClusterAdmin will build the full topology.
 - If individual shards require different credentials from the mongos, MClusterAdmin will prompt you per shard.
+- The connection lasts until you click **Disconnect**, close the tab, or MClusterAdmin is restarted. Reloading the page keeps it, along with the page, instance, database and collection you were on. The Back and Forward buttons of the browser move between the pages you opened. Each tab has a connection of its own.
 
 ---
 
@@ -194,15 +257,18 @@ MClusterAdmin authenticates as a regular MongoDB user — there is no separate u
 
 | Dashboard / Feature | Built-in role(s) needed | Underlying commands / actions |
 |---------------------|-------------------------|------------------------------|
-| Topology Discovery, RS Status, Cluster Diagram | `clusterMonitor` | `listShards`, `getCmdLineOpts`, `replSetGetStatus`, `replSetGetConfig`, find on `config.mongos`, `$currentOp` |
+| Topology Discovery, RS Status, Cluster Topology | `clusterMonitor` | `listShards`, `getCmdLineOpts`, `replSetGetStatus`, `replSetGetConfig`, find on `config.mongos`, `$currentOp`, `serverStatus` |
 | RS Configuration — **view** | `clusterMonitor` | `replSetGetConfig`, `getDefaultRWConcern` |
 | RS Configuration — **apply changes** | `clusterManager` | `replSetReconfig`, `setDefaultRWConcern` |
 | Sharding Status, Chunk Distribution, Database Stats | `clusterMonitor` | `balancerStatus`, `listDatabases`, find / aggregate on `config.collections`, `config.chunks`, `config.databases`, `config.changelog` |
 | Balancer Control | `clusterManager` | `balancerStart`, `balancerStop` |
 | Collection Stats, Index Management — **list** | `readAnyDatabase` *(or `dbAdminAnyDatabase`)* | `dbStats`, `collStats`, `listCollections`, `listIndexes`, `$indexStats` |
 | Index Management — **drop index** | `dbAdminAnyDatabase` | `dropIndex` |
-| Server Status, Host Info, Network Compression, WiredTiger, Top Commands, Live Traffic Monitor | `clusterMonitor` | `serverStatus`, `hostInfo`, `top`, `getParameter` |
+| Search — **view** | `clusterMonitor` + `readAnyDatabase` | `getParameter`, find on `__mdb_internal_search`, `$listSearchIndexes` |
+| Search — **create / edit / drop index** | `dbAdminAnyDatabase` | `createSearchIndexes`, `updateSearchIndex`, `dropSearchIndex` |
+| Server Status, Host Info, Network Compression, WiredTiger, Memory, Top Commands, Live Traffic Monitor | `clusterMonitor` | `serverStatus`, `hostInfo`, `top`, `getParameter` |
 | Flow Control — **set** | `hostManager` | `setParameter` (`enableFlowControl`, `flowControlTargetLagSeconds`) |
+| Memory — **heap profiling on/off** (MongoDB 8.0+) | `hostManager` | `setParameter` (`heapProfilingSampleIntervalBytes`) |
 | Current Ops | `clusterMonitor` | `$currentOp` with `inprog` action |
 | Kill Operations | `hostManager` | `killop` |
 | Slow Queries — **browse `system.profile`** | `clusterMonitor` | find on `<db>.system.profile` |
@@ -227,7 +293,7 @@ db.createUser({
   roles: [
     { role: "clusterMonitor",       db: "admin" },  // monitoring, RS / sharding status, getLog, find on system.profile and config.*
     { role: "clusterManager",       db: "admin" },  // balancer, default RWC, replSetReconfig
-    { role: "hostManager",          db: "admin" },  // killOp, setParameter (flow control)
+    { role: "hostManager",          db: "admin" },  // killOp, setParameter (flow control, heap profiling)
     { role: "dbAdminAnyDatabase",   db: "admin" },  // drop index, profile command, dbStats / collStats on any DB
     { role: "readAnyDatabase",      db: "admin" },  // explain on user collections, find on any DB
     { role: "userAdminAnyDatabase", db: "admin" },  // user / role management
@@ -262,7 +328,7 @@ db.createUser({
 })
 ```
 
-This account can use every monitoring-only dashboard (RS Status, Cluster Diagram, Sharding Status, Server Status, Host Info, Live Traffic, Current Ops, Slow Queries with EXPLAIN, Log Viewer, Oplog Stats, Database / Collection Stats, Index list). All write-back features (balancer toggle, RS reconfig, flow control, kill op, drop index, set profile level, user / role management) will be refused both by MClusterAdmin (when launched with `--view-only`) and by MongoDB itself (insufficient privileges).
+This account can use every monitoring-only dashboard (RS Status, Cluster Topology, Sharding Status, Server Status, Host Info, Live Traffic, Current Ops, Slow Queries with EXPLAIN, Log Viewer, Oplog Stats, Database / Collection Stats, Index list). All write-back features (balancer toggle, RS reconfig, flow control, kill op, drop index, set profile level, user / role management) will be refused both by MClusterAdmin (when launched with `--view-only`) and by MongoDB itself (insufficient privileges).
 
 ### Quick alternative — `root`
 
@@ -280,12 +346,42 @@ This is the simplest option but the least defensible from a least-privilege stan
 
 ```
 mclusteradmin/
-├── main.go              # Go backend — HTTP server and all API handlers
-└── templates/
-    └── index.html       # Single-page frontend (Tailwind CSS, vanilla JS)
+├── main.go         # Flags, routes, embedded UI
+├── mongoconn.go    # Client pool, command helpers
+├── uri.go          # Connection strings, per-shard credentials
+├── topology.go     # Cluster discovery
+├── replset.go      # Replica set status and configuration
+├── flow.go         # Traffic per node and connected applications, for Cluster Topology
+├── sharding.go     # Balancer, chunk distribution
+├── server.go       # Server status, host info, WiredTiger, logs
+├── memory.go       # Memory summary, heap profiling
+├── heapstacks.go   # Sorts heap profile call stacks into sub-systems
+├── database.go     # Database, collection and index statistics
+├── oplog.go        # Oplog statistics and analysis
+├── search.go       # Percona Search: mongot instances, search indexes
+├── ops.go          # Current operations, killOp
+├── profiler.go     # Profiler, explain
+├── users.go        # Users and roles
+├── security.go     # Security status
+├── export.go       # Compression for HTML exports
+├── report.go       # --report: collects the answers of the API into one HTML file
+├── prompt.go       # --report: asks for the credentials of a shard
+├── redact.go       # Keeps passwords out of reports and exports
+├── session.go      # Encrypts the connection a browser tab keeps for reloads
+├── tls.go          # Self-signed certificate
+├── bsonutil.go     # BSON to JSON conversion
+├── httputil.go     # JSON responses, view-only guard
+├── templates/
+│   ├── index.html  # Single-page frontend (vanilla JS)
+│   ├── app.css     # Generated Tailwind CSS classes
+│   ├── console.css # The optional Console style
+│   ├── fonts/      # IBM Plex, used by the Console style (SIL Open Font License)
+│   └── fzstd.js    # zstd decoder for HTML exports (MIT, by Arjun Barrett)
+└── scripts/
+    └── build-css.sh  # Regenerates app.css
 ```
 
-The entire application ships as a single self-contained binary plus the `templates/` directory.  
+The entire application, UI included, ships as a single self-contained binary.  
 No database, no configuration file, and no external services are required to run.
 
 ---
@@ -299,7 +395,8 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 | Endpoint | Key Parameters | Description |
 |----------|---------------|-------------|
 | `POST /api/ping` | `uri` | Test connectivity, returns latency in ms |
-| `POST /api/topology` | `uri` | Discover cluster topology (sharded / replica set) |
+| `POST /api/session/seal`, `/api/session/open` | JSON body; the `sealed` text | Encrypt and decrypt what the page needs to reconnect after a reload; the key is made at start and never leaves the process |
+| `POST /api/topology` | `uri` | Discover cluster topology (sharded / replica set / standalone) |
 
 ### Replica Set
 
@@ -328,6 +425,32 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 | `POST /api/server/hostinfo` | `uri` | `hostInfo` + memory from `serverStatus` |
 | `POST /api/server/top-commands` | `uri` | Top 25 commands by call count |
 | `POST /api/server/getparam` | `uri`, `param` | `getParameter` for a named parameter |
+| `POST /api/server/memory` | `uri` | Memory sections of `serverStatus`, host memory, heap sampling state and, while sampling is on, the heap profile with classified call stacks (read with `getLog`) |
+| `POST /api/server/heap-profiling` | `uri`, `interval` | Set `heapProfilingSampleIntervalBytes` (MongoDB 8.0+): `0` is off, otherwise at least 10000. Not kept across restarts |
+
+### Search (mongot)
+
+| Endpoint | Key Parameters | Description |
+|----------|---------------|-------------|
+| `POST /api/search/status` | `node[]`, `ports` | `mongotHost` of each node, and version, health and metrics, memory included, of every `mongot` found that way. `ports`: optional JSON, `{"host:27028": {"health": 8080, "metrics": 9946}}` |
+| `POST /api/search/indexes` | `uri`, `db`, `collection` | All search indexes, or those of one collection, with definition and status per `mongot` |
+| `POST /api/search/create-index` | `uri`, `db`, `collection`, `name`, `type`, `definition` | `type` is `search` or `vectorSearch`, `definition` is JSON |
+| `POST /api/search/update-index` | `uri`, `db`, `collection`, `name`, `definition` | Replace the definition of an index |
+| `POST /api/search/drop-index` | `uri`, `db`, `collection`, `name` | Drop a search index |
+
+MClusterAdmin learns the address of each `mongot` from `mongotHost` of the `mongod` and `mongos` processes. For health and metrics it connects to `mongot` directly, over HTTP: ports 8080 and 9946 as in Percona's documentation, or the two ports after the gRPC port, as set up by [mlaunch-go](https://github.com/PrzemekMalkowski/mlaunch-go). Other ports can be entered on the page. In `mongot.yml`, `healthCheck.address` and `metrics.address` have to be reachable from MClusterAdmin; with `localhost` they are not, unless both run on one host. Everything else works without them. The version comes from the explain output of a search that a `mongod` runs on `local.startup_log`; `mongot` logs it as a search without an index, once per start.
+
+### Export
+
+| Endpoint | Key Parameters | Description |
+|----------|---------------|-------------|
+| `POST /api/export/compress` | `level` (query string, 1–22) | Returns the request body compressed with zstd; used by the HTML export. The encoder has four speeds, so levels are rounded to about 1, 3, 7 and 11 |
+
+To get the raw JSON out of a compressed export or a report:
+
+```bash
+grep -m1 '^<script id="data"' export.html | sed 's/^[^>]*>//;s/<.*//' | base64 -d | zstd -d > export.json
+```
 
 ### Databases & Collections
 
@@ -348,7 +471,7 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 |----------|---------------|-------------|
 | `POST /api/current-op` | `uri` | `$currentOp` — all users, idle connections, idle cursors |
 | `POST /api/kill-op` | `uri`, `opid` | Kill a single operation |
-| `POST /api/kill-op` | `uri`, `batch=true`, `op`, `ns`, `app`, `min_secs` | Batch kill with filters |
+| `POST /api/kill-op` | `uri`, `batch=true`, `op`, `ns`, `app`, `min_secs`, `dry_run` | Batch kill with filters. With `dry_run=true` returns the matching operations without killing them |
 
 ### Profiler & Logs
 
@@ -366,7 +489,7 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 
 | Endpoint | Key Parameters | Description |
 |----------|---------------|-------------|
-| `POST /api/user/users` | `uri`, `db` | List users in a database |
+| `POST /api/user/users` | `uri`, `db` | List users in a database, with roles as `{role, db}` |
 | `POST /api/user/create-user` | `uri`, `db`, `username`, `password`, `roles` | Create a user |
 | `POST /api/user/delete-user` | `uri`, `db`, `username` | Drop a user |
 | `POST /api/user/set-user-roles` | `uri`, `db`, `username`, `roles` | Replace a user's roles |
@@ -391,6 +514,7 @@ MClusterAdmin is designed as an **internal / ops tool**. Before exposing it:
 - MClusterAdmin does not implement its own login system — it relies on MongoDB's built-in access control via the connection URI.
 - Use `--view-only` when granting access to operators or teams who need visibility into the cluster but must not be able to alter it. In this mode all destructive UI controls are hidden and every mutating API endpoint returns `403 Forbidden` regardless of the MongoDB user's own privileges.
 - All destructive operations (kill op, drop index, delete user/role, stop balancer) require explicit user action in the UI.
+- To survive a reload of the page, the connection is kept in the session storage of the browser tab, encrypted with a key that only the running MClusterAdmin process has. **Disconnect** removes it for good; closing the tab does too, unless the browser reopens the closed tab. The browser history holds host, database and collection names, but no credentials.
 
 ---
 
@@ -402,6 +526,13 @@ Please open an issue first to discuss significant changes.
 ```bash
 # Run locally during development
 go run . --debug --tcp_port 8787
+
+# Tests
+go test .
+
+# After using a new Tailwind class in templates/index.html
+# (needs the standalone Tailwind CSS v3 binary, see the script)
+scripts/build-css.sh
 ```
 
 ---
@@ -409,7 +540,7 @@ go run . --debug --tcp_port 8787
 ## 📜 License
 
 MClusterAdmin is free software: you can redistribute it and/or modify it under the terms of the  
-**GNU General Public License version 3** as published by the Free Software Foundation.
+**GNU General Public License version 3** only, as published by the Free Software Foundation; see [LICENSE](LICENSE).
 
 This program is distributed in the hope that it will be useful, but **WITHOUT ANY WARRANTY**;  
 without even the implied warranty of **MERCHANTABILITY** or **FITNESS FOR A PARTICULAR PURPOSE**.  

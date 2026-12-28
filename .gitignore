@@ -2,3 +2,8 @@ mca
 mca.crt
 mca.key
 .goreleaser.yaml
+captions.*
+2026-10-02_22-56.png
+dist/
+mca-0.3.7
+tmp/
