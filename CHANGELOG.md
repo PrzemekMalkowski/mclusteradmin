@@ -2,6 +2,29 @@
 
 All notable changes to MClusterAdmin will be documented in this file.
 
+## v0.3.9 (2026-12-30)
+
+### Added
+
+- Search: the likely reason why an index stays `PENDING`, or why its new version is not being built: builds paused because of the disk, no server to sync from, a queue of builds, failed attempts, or a `mongot` that is down
+- Kubernetes: RS Status and Cluster Topology show the node of each member with Percona Operator for MongoDB, and warn where members of one replica set share a node, and whether the set could still elect a primary without it
+- Sign-in with a token per person (`--tokens`): people are added and removed without a restart, and the log has who signed in and who called for a change
+- A web UI for one cluster (`--connect`, `--password-file`): it connects by itself, nobody has to paste a connection string, and the password stays on the server and is used only for hosts of that cluster. View-only by default
+- README: how to run MClusterAdmin in Kubernetes for several people, and what to set with Percona Operator for MongoDB
+
+### Changed
+
+- Search: where a `mongot` in Kubernetes has no metrics, the page names the setting of Percona Operator for MongoDB that turns them on
+- Requests that a browser sends on behalf of another website are refused. A reverse proxy that serves MClusterAdmin over plain HTTP has to keep the `Host` header
+- Hosts are listed without the domain that all members have in common, such as `.<namespace>.svc.cluster.local:27017`; the full name shows on hover
+
+### Fixed
+
+- Long hostnames, as in Kubernetes, no longer push the filter of the Log Viewer and the buttons of other pages off the screen or squeeze their titles
+- Routers whose hostname cannot be reached, as in Kubernetes, are listed under their own name (the pod) instead of a number that could move to another router between two looks
+- In such clusters a shard member could be listed as a router, and a router that had just been restarted was missing
+- Live Traffic: a server that does not answer is marked as such, with a gap in its line, instead of keeping its last value; it no longer holds up the samples of the others
+
 ## v0.3.8 (2026-12-28)
 
 ### Added

@@ -413,7 +413,11 @@ func maskOnRequest(next http.Handler) http.Handler {
 		next.ServeHTTP(answer, r)
 		body := answer.body.Bytes()
 		if strings.HasPrefix(w.Header().Get("Content-Type"), "application/json") {
-			if body = []byte(maskJSON(string(body), func(s string) string { return maskText(withoutUserinfo(s)) })); !json.Valid(body) {
+			known := func(s string) string { return s }
+			if cluster != nil { // the page removes the passwords it knows, and this is not one of them
+				known = cluster.secrets().removeKnown
+			}
+			if body = []byte(maskJSON(string(body), func(s string) string { return maskText(withoutUserinfo(known(s))) })); !json.Valid(body) {
 				jsonErr(w, "the answer could not be cleaned of passwords", http.StatusInternalServerError)
 				return
 			}

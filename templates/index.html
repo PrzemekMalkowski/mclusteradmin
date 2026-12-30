@@ -145,6 +145,9 @@ button.fl-node[aria-expanded=true]{outline:2px solid var(--mg);outline-offset:1p
 .btn-danger:hover{background:var(--red-bg);}
 .btn-go{border:1px solid var(--mg);color:var(--mg);font-size:.75rem;padding:4px 12px;border-radius:5px;background:color-mix(in srgb,var(--mg) 8%,transparent);cursor:pointer;transition:all .15s;font-weight:600;}
 .btn-go:hover{background:color-mix(in srgb,var(--mg) 18%,transparent);}
+#topoTag{white-space:nowrap;}
+.page-head{flex-wrap:wrap;}.page-head>.flex-1{flex-basis:14rem;}.page-head>.shrink-0{flex-shrink:1;min-width:0;}
+.page-head select{max-width:min(30rem,100%);text-overflow:ellipsis;}
 .fi{background:var(--bg);border:1px solid var(--border);border-radius:5px;color:var(--fg);font-family:var(--mono);font-size:.8rem;padding:5px 10px;outline:none;}
 .fi:focus{border-color:var(--mg);}select.fi option{background:var(--panel);}
 .db-bar-wrap{background:var(--track);border-radius:3px;height:8px;overflow:hidden;flex:1;}
@@ -177,7 +180,7 @@ button.fl-node[aria-expanded=true]{outline:2px solid var(--mg);outline-offset:1p
     <div class="logo ico">🍃</div>
     <span class="brand font-bold text-lg tracking-tight">MCluster<span class="text-mg">Admin</span></span>
   </div>
-  <div class="flex items-center gap-2 flex-1 max-w-xl">
+  <div class="flex items-center gap-2 flex-1 max-w-xl"{{if .Managed}} style="display:none"{{end}}>
     <input id="uriInput" type="text" placeholder="mongodb://user:pass@host:27017"
       class="flex-1 bg-panel-inner border border-panel-border rounded px-3 py-1.5 text-sm font-mono text-gray-200 placeholder-gray-600 outline-none focus:border-mg transition-colors"
       onpaste="uriInputPaste(event)" oninput="uriInputChanged(this)"/>
@@ -189,6 +192,7 @@ button.fl-node[aria-expanded=true]{outline:2px solid var(--mg);outline-offset:1p
   <div id="connUri" class="text-xs text-gray-500 font-mono truncate hidden mr-2"></div>
   <div id="pingMs" class="text-xs text-gray-500 font-mono hidden"></div>
   <div id="topoTag" class="hidden text-xs font-bold px-2 py-1 rounded-full bg-blue-900/40 text-blue-400"></div>
+  <button id="signOutBtn" onclick="signOut()" class="btn-sm hidden whitespace-nowrap"></button>
   <button id="exportBtn" onclick="openExport()" class="btn-sm hidden whitespace-nowrap" title="Save the views as one self-contained HTML file"><i class="ico">⬇ </i>Export</button>
   <select id="styleSel" onchange="setStyle(this.value)" class="btn-sm" title="Style of the user interface" aria-label="Style of the user interface"><option value="classic">Classic</option><option value="console">Console</option></select>
   <button id="themeBtn" onclick="toggleTheme()" class="btn-sm" title="Switch between light and dark mode" aria-label="Switch between light and dark mode">🌙</button>
@@ -234,10 +238,25 @@ button.fl-node[aria-expanded=true]{outline:2px solid var(--mg);outline-offset:1p
 </aside>
 
 <main id="main" class="flex-1 overflow-y-auto p-6 space-y-5">
-  <div class="text-gray-500 text-sm mt-20 text-center">Enter a MongoDB connection URI and click <strong class="text-gray-300">Connect</strong>.</div>
-</main>
+{{if not .Managed}}  <div class="text-gray-500 text-sm mt-20 text-center">Enter a MongoDB connection URI and click <strong class="text-gray-300">Connect</strong>.</div>
+{{end}}</main>
 </div>
 
+{{if .SignIn}}<!-- SIGN-IN -->
+<div id="signInModal" class="modal-wrap fixed inset-0 bg-black/60 z-50 items-center justify-center">
+  <form onsubmit="signIn(event)" class="bg-panel border border-panel-border rounded-xl w-[420px] shadow-2xl">
+    <div class="px-5 py-4 border-b border-panel-border font-bold"><i class="ico">🔑 </i>Sign in to MClusterAdmin</div>
+    <div class="p-5 space-y-4">
+      <div><label for="signInToken" class="text-xs text-gray-500 font-semibold block mb-1">Your access token</label><input id="signInToken" type="password" class="fi w-full" autocomplete="current-password" required></div>
+      <div id="signInError" class="text-xs text-red-400" role="alert"></div>
+      <div class="text-xs text-gray-500">You get it from whoever runs this MClusterAdmin.</div>
+    </div>
+    <div class="flex gap-2 justify-end px-5 py-4 border-t border-panel-border">
+      <button class="bg-mg text-mg-on font-bold text-sm px-4 py-1.5 rounded hover:bg-mg-dark">Sign in</button>
+    </div>
+  </form>
+</div>
+{{end}}
 <!-- EDIT MEMBER MODAL -->
 <div id="shardAuthModal" class="modal-wrap fixed inset-0 bg-black/60 z-50 items-center justify-center">
   <div class="bg-panel border border-panel-border rounded-xl w-[420px] shadow-2xl">
@@ -717,6 +736,8 @@ button.fl-node[aria-expanded=true]{outline:2px solid var(--mg);outline-offset:1p
 <script>
 // ── View-only mode: injected by the Go template at serve time ─────────────
 const VIEW_ONLY = {{if .ViewOnly}}true{{else}}false{{end}};
+const SIGN_IN = {{if .SignIn}}true{{else}}false{{end}}; // needs a token, see signin.go
+const MANAGED = {{if .Managed}}true{{else}}false{{end}}; // made for one cluster, see cluster.go
 const APP_VERSION = "{{.Version}}";
 const ZSTD_DECODER = {{.Fzstd}}; // source code, for the exported file
 let report = null; // in a file made with --report: what it holds
@@ -732,8 +753,9 @@ let pendingShardAuth=null; // {shardId, onComplete, onCancel}
 let declinedShardAuth={}; // shardId -> true once the user hit Cancel — stops re-prompting until they explicitly re-authenticate
 let _lgParsed=[]; // Current log viewer display lines — kept module-level so lgToggle can access them by row index
 // Live Traffic Monitor state
-let tmRunning=false, tmIntervalId=null, tmInFlight=false, tmGen=0;
-let tmSeries={}, tmPrev={};         // {hostId: {metricKey: {times[], values[]}}}
+let tmRunning=false, tmIntervalId=null, tmGen=0;
+let tmBusy=new Set(), tmSilent=new Set(); // host IDs with a request under way, and those that did not answer the last one
+let tmSeries={}, tmPrev={};         // {hostId: {metricKey: {times[], values[]}}}, with the value NaN where the host did not answer
 let tmSelMetrics=[], tmSelHosts=[]; // active metric/host selection
 let tmWindowSecs=3600, tmIntervalSecs=1;
 let tmHidden=new Set();             // host IDs whose series are hidden on the chart
@@ -934,6 +956,51 @@ function keepSession(){
     if(sealed && id===sessionId) try { sessionStorage.setItem('mca-session', sealed); } catch(_) {}
   });
 }
+// ── Sign-in, and a server made for one cluster ────────────────────────────────
+let managedUri='';
+if(SIGN_IN){
+  const send=window.fetch;
+  window.fetch=async(...a)=>{const r=await send(...a);if(r.headers.get('X-Sign-In')) askToSignIn();return r;};
+}
+function askToSignIn(){
+  const m=document.getElementById('signInModal');
+  if(m.classList.contains('open')) return;
+  clearInterval(tmIntervalId); tmIntervalId=null; tmRunning=false;
+  m.classList.add('open'); document.getElementById('signInToken').focus();
+}
+async function signIn(event){
+  event.preventDefault();
+  const field=document.getElementById('signInToken'), show=t=>{document.getElementById('signInError').textContent=t;};
+  show('');
+  let r; try { r=await (await fetch('/api/login',{method:'POST',body:new URLSearchParams({token:field.value})})).json(); } catch(e) { r={error:'MClusterAdmin does not answer.'}; }
+  if(r.error){show(r.error);field.select();return;}
+  location.reload();
+}
+async function signOut(){
+  try { sessionStorage.removeItem('mca-session'); } catch(_) {}
+  try { await fetch('/api/logout',{method:'POST'}); } catch(_) { return toast('MClusterAdmin does not answer. You are still signed in.','error'); }
+  location.replace(location.pathname);
+}
+async function start(){
+  if(SIGN_IN||MANAGED){
+    let me; try { me=await (await fetch('/api/me')).json(); } catch(e) { me={error:'MClusterAdmin does not answer.'}; }
+    if(me.error){
+      if(!document.querySelector('#signInModal.open')) setMain(`<div class="space-y-3">${errBox(me.error)}<button onclick="start()" class="btn-sm">Try again</button></div>`);
+      return;
+    }
+    managedUri=me.connect||'';
+    const out=document.getElementById('signOutBtn');
+    out.textContent=me.user+' · Sign out'; out.classList.toggle('hidden',!me.user);
+  }
+  let kept; try { kept=sessionStorage.getItem('mca-session'); } catch(_) {}
+  return managedUri&&!kept ? connectManaged() : restoreSession();
+}
+async function connectManaged(){
+  setStatus('CONNECTING…','yellow'); setLoading();
+  const failed=await connect(managedUri);
+  if(failed?.error) setMain(`<div class="space-y-3">${errBox(failed.error)}<button onclick="connectManaged()" class="btn-sm">Try again</button></div>`);
+}
+
 async function restoreSession(){
   let sealed; try { sealed=sessionStorage.getItem('mca-session'); } catch(_) {}
   if(!sealed) return;
@@ -945,6 +1012,7 @@ async function restoreSession(){
   if(!kept.error) failed=await connect(kept.uri, kept);
   else if(!kept.offline){ // the page stays in the address, to return to it
     sessionStorage.removeItem('mca-session');
+    if(managedUri) return connectManaged();
     setStatus('DISCONNECTED','yellow');
     return setMain('<div class="text-gray-500 text-sm mt-20 text-center">MClusterAdmin was restarted, which ends all connections. Please connect again.</div>');
   }
@@ -1282,14 +1350,14 @@ function buildInstanceOptions(currentURI){
   for(const m of memberNodes){
     if(m.role==='arbiter') continue; // arbiters cannot authenticate data operations
     const mUri = injectCredsIntoUri(m.uri);
-    const label = `${m.rs}/${m.id.split('/')[1]||m.id} (${m.role})`;
+    const label = `${memberLabel(m)} (${m.role})`;
     opts.push({uri: mUri, label, role: m.role, config: isConfigRs(m.rs)});
   }
 
   // Named mongos nodes — inject credentials
   for(const n of namedMongos){
     const nUri = injectCredsIntoUri(n.uri);
-    opts.push({uri: nUri, label:`${n.id} (mongos) · ${getHostFromUri(n.uri)}`, role:'mongos'});
+    opts.push({uri: nUri, label:`${n.id} (mongos) · ${hostShort(getHostFromUri(n.uri))}`, role:'mongos'});
   }
 
   if(topology.type!=='sharded'&&memberNodes.length===0){
@@ -1315,7 +1383,7 @@ function instanceSelect(currentURI,onchangeFn,extra=[]){
   if(opts.length<=1) return '';
   return `<div class="flex items-center gap-2">
     <span class="text-xs text-gray-500">Instance:</span>
-    <select onchange="${onchangeFn}(this.value)" class="fi text-xs">
+    <select onchange="${onchangeFn}(this.value)" class="fi text-xs" title="${esc(getHostFromUri(currentURI)||currentURI)}">
       ${opts.map(o=>`<option value="${esc(o.uri)}" ${o.uri===currentURI?'selected':''}>${esc(o.label)}</option>`).join('')}
     </select></div>`;
 }
@@ -1334,7 +1402,7 @@ function buildMongodInstanceOptions(){
   for(const m of memberNodes){
     if(m.role==='arbiter') continue; // arbiters carry no data, no profile
     const mUri = injectCredsIntoUri(m.uri);
-    const label = `${m.rs}/${m.id.split('/')[1]||m.id} (${m.role})`;
+    const label = `${memberLabel(m)} (${m.role})`;
     opts.push({uri: mUri, label, role: m.role, config: isConfigRs(m.rs)});
   }
   // Plain RS with no per-member breakdown discovered yet — fall back to seed
@@ -1354,7 +1422,7 @@ function mongodInstanceSelect(currentURI,onchangeFn){
   }
   return `<div class="flex items-center gap-2">
     <span class="text-xs text-gray-500">Mongod:</span>
-    <select onchange="${onchangeFn}(this.value)" class="fi text-xs">
+    <select onchange="${onchangeFn}(this.value)" class="fi text-xs" title="${esc(getHostFromUri(currentURI)||currentURI)}">
       ${opts.map(o=>`<option value="${esc(o.uri)}" ${o.uri===currentURI?'selected':''}>${esc(o.label)}</option>`).join('')}
     </select></div>`;
 }
@@ -1381,6 +1449,12 @@ function setMainWithError(icon, title, actions, errorMsg, instanceUri){
 }
 
 // ═══════════════════════════════════════════════════════════ RS STATUS
+// n: a Kubernetes node that runs several members of one replica set
+function sharedNodeText(n){
+  const what=n.voters>1?`${n.voters} of ${n.allVoters} voting members`:`${n.members.length} members`;
+  return `${what} run on the Kubernetes node ${n.node}. `+(n.critical?'If it fails, there is no majority left to elect a primary.':'If it fails, the others can still elect a primary.')
+    +' Pod anti-affinity by kubernetes.io/hostname keeps members on different nodes.';
+}
 async function rsStatus(){
   const rsList=rsNodesList();
   const results=rsList.length>0
@@ -1412,19 +1486,20 @@ async function rsStatus(){
         <span class="mb b-SECONDARY ml-1">${mems.filter(m=>m.stateStr==='SECONDARY').length}S</span>
         <span class="text-gray-600 mono text-xs ml-auto">term ${d.term||'?'} · writeMajority: <span class="text-gray-400">${d.writeMajorityCount??'?'}</span> · votingMembers: <span class="text-gray-400">${d.votingMembersCount??'?'}</span></span>
       </div>
-      <table class="dt"><thead><tr><th>ID</th><th>Host</th><th>State</th><th>Health</th><th>Uptime</th><th>Sync Source</th><th>Config Ver</th></tr></thead>
+      ${(rs.shared||[]).map(n=>`<div class="px-4 py-3 text-xs text-yellow-400"><i class="ico-only" data-t="⚠&#xFE0E;">⚠️</i> ${esc(sharedNodeText(n))}</div>`).join('')}
+      <table class="dt"><thead><tr><th>ID</th><th>Host</th>${rs.nodes?'<th>Kubernetes Node</th>':''}<th>State</th><th>Health</th><th>Uptime</th><th>Sync Source</th><th>Config Ver</th></tr></thead>
       <tbody>${mems.map(m=>`<tr>
-        <td class="mono">${m._id}</td><td class="mono text-xs">${esc(m.name)}</td>
+        <td class="mono">${m._id}</td><td class="mono text-xs">${hostSpan(m.name)}</td>${rs.nodes?`<td class="mono text-xs text-gray-500">${esc(rs.nodes[m.name]||'—')}</td>`:''}
         <td><span class="mb ${stateCol(m.stateStr)}">${m.stateStr}</span></td>
         <td>${m.health===1?'<span class="text-mg ok">✓</span>':'<span class="text-red-400">✗</span>'}</td>
         <td class="mono text-xs text-gray-500">${m.uptime!==undefined?uptimeH(m.uptime):'—'}</td>
-        <td class="mono text-xs text-gray-500">${esc(m.syncSourceHost||'—')}</td>
+        <td class="mono text-xs text-gray-500">${m.syncSourceHost?hostSpan(m.syncSourceHost):'—'}</td>
         <td class="mono text-xs">${m.configVersion||'?'}</td>
       </tr>`).join('')}</tbody></table></div>`;
   }
   const allMems=results.flatMap(r=>(r.data||{}).members||[]);
   setMain(`<div class="space-y-5">
-    ${pageHeader('📡','RS Status',topology.type==='sharded'?`Sharded · ${results.length} replica sets`:`rs.status()`,
+    ${pageHeader('📡','RS Status',(topology.type==='sharded'?`Sharded · ${results.length} replica sets`:`rs.status()`)+(membersDomain()?` · all members end with ${esc(membersDomain())}`:''),
       `<button onclick="nav('rsStatus')" class="btn-sm">↻ Refresh</button>`)}
     <div class="grid grid-cols-4 gap-3">
       ${statCard('RS Sets',results.length,topology.type,'text-blue-400')}
@@ -1688,7 +1763,7 @@ async function flowLoadSet(s){
       state:up?m.stateStr:'DOWN',source:up?(m.syncSourceHost||m.syncingTo||''):'',uptime:m.uptime,
       id:c._id??m._id,priority:c.priority,votes:c.votes,hidden:!!c.hidden,tags:c.tags||{},known:!!conf[m.name]};
   });
-  return {loading:false,error:'',name:st.data.set||s.id,members,primary:primary?.name||'',
+  return {loading:false,error:'',name:st.data.set||s.id,members,primary:primary?.name||'',shared:st.shared||[],
     term:st.data.term,majority:st.data.majorityVoteCount};
 }
 
@@ -1721,6 +1796,18 @@ function flowDomain(hosts){
   let n=0; while(names.every(l=>l.length>n+1&&l[n]===names[0][n])) n++;
   return n?'.'+names[0].slice(0,n).reverse().join('.')+(ports.size===1?[...ports][0]:''):'';
 }
+
+// A host without the part that all members have in common. Lists use it, as the
+// names in Kubernetes are so long that they push the rest off the screen.
+const membersDomain=()=>flowDomain(memberNodes.map(m=>getHostFromUri(m.uri)));
+function hostShort(h,domain=membersDomain()){
+  h=String(h||'');
+  const port=domain.match(/:\d+$/)?.[0]||'', end=port?domain.slice(0,-port.length):domain;
+  const own=h.match(/:\d+$/)?.[0]||'', name=own?h.slice(0,-own.length):h;
+  return end&&name.endsWith(end)?name.slice(0,-end.length)+(own===port?'':own):h;
+}
+const hostSpan=h=>`<span title="${esc(h)}">${esc(hostShort(h))}</span>`;
+const memberLabel=m=>(m.rs?m.rs+'/':'')+hostShort(m.id.split('/')[1]||m.id);
 
 // Applications by name and driver, with their connections per node.
 function flowApps(F){
@@ -1893,7 +1980,7 @@ function flowDraw(){
   const open=box.querySelector('.fl-detail:not([hidden])')?.dataset.host;
   flowMeasureLag(F);
   const known=[...F.routers,...F.sets.flatMap(s=>s.members)];
-  F.domain=flowDomain([...known.map(n=>n.host),...F.mongots.map(t=>t.address)]);
+  F.domain=flowDomain(known.map(n=>n.host));
   const L=flowLayout(F,box.clientWidth-8);
   const near={}, link=(a,b)=>(near[a]??=new Set([a])).add(b);
   for(const [a,others] of L.pairs) for(const b of others){link(a,b);link(b,a);}
@@ -1908,7 +1995,7 @@ function flowDraw(){
     const role=s.role==='replicaset'?'replica set':s.role==='shard'&&s.id==='config'?'config shard':s.role;
     return `<div class="fl-lane" style="left:${l.x.toFixed(1)}px;top:${l.y}px;width:${l.w.toFixed(1)}px;height:${l.h}px">
       <div class="fl-lane-head">${s.id||s.name?`<span class="mono font-semibold text-gray-200">${esc(s.id||s.name)}</span>`:''}
-        <span class="mb b-${s.role==='configsvr'?'configsvr':'shard'}">${esc(role)}</span><span class="ml-auto text-xs text-gray-500">${quorum}</span></div>
+        <span class="mb b-${s.role==='configsvr'?'configsvr':'shard'}">${esc(role)}</span>${(s.shared||[]).map(n=>`<span class="mb b-warn" title="${esc(sharedNodeText(n))}">${n.members.length} of ${s.members.length} on one node</span>`).join('')}<span class="ml-auto text-xs text-gray-500">${quorum}</span></div>
       ${s.loading?'<div class="flex items-center gap-2 px-4 pt-4 text-xs text-gray-500"><div class="spinner" style="width:14px;height:14px;border-width:1.5px"></div>Connecting…</div>'
         :s.error?`<div class="fl-lane-error">${cardErrBlock(s.error,shardIdForUri(s.uri))}</div>`:''}</div>`;
   }).join('');
@@ -1922,7 +2009,7 @@ function flowDraw(){
   document.getElementById('flowSub').textContent=[
     sets?`${sets} shard${sets>1?'s':''}`:'', F.routers.length?`${F.routers.length} router${F.routers.length>1?'s':''}`:'',
     versions.length?'v'+versions.join(', v'):'',
-    F.domain?`all hosts end with ${F.domain}`:'',
+    F.domain?`all members end with ${F.domain}`:'',
     !F.sampled?'measuring…':versions.length?`reads and writes per second, measured over ${F.windowSecs} s at ${F.at.toLocaleTimeString()}`:'',
   ].filter(Boolean).join(' · ');
   const again=open&&[...box.querySelectorAll('.fl-detail')].find(d=>d.dataset.host===open);
@@ -1933,6 +2020,10 @@ function flowLegend(L){
   const has=c=>L.edges.some(e=>e.cls.includes(c));
   const keys=[['fl-req','requests'],['fl-rep','replication'],['fl-meta','cluster metadata'],['fl-srch','search queries']].filter(([c])=>has(c));
   return keys.length?`<div class="fl-legend">${keys.map(([c,t])=>`<span><svg width="26" height="8" aria-hidden="true"><path class="fl-line ${c}" stroke-width="2.5" d="M0,4H26"/></svg>${t}</span>`).join('')}</div>`:'';
+}
+
+function flowRouterName(r){
+  return /^(\d+\.){3}\d+:|^\[/.test(r.host)&&!/^mongos(-\d+)?$/.test(r.id)?r.id:'';
 }
 
 // One box of the diagram, and the panel a click on it opens.
@@ -1950,7 +2041,8 @@ function flowNode(F,n,at,near){
   const rates=(...what)=>l.error?`<span class="text-red-400">${esc(/auth/i.test(l.error)?'no access':'cannot connect')}</span>`
     :l.version?what.map(k=>`<b>${flowRate(l[k])}</b> ${k}/s`).join('<span class="fl-dot"> </span>'):'<span class="text-gray-600">…</span>';
   const clients=list=>list.map(c=>`${esc(c.app||flowDriver(c.driver))} (${c.connections})`).join('<br>');
-  const short=h=>F.domain?h.replace(F.domain,''):h;
+  // A router found by its IP is called by its name, unless it only has a number
+  const short=h=>{const r=F.routers.find(r=>r.host===h);return r&&flowRouterName(r)||hostShort(h,F.domain);};
   let name=short(x.host||''), sub='', third='', cls='', title=x.host;
 
   if(n.kind==='app'){
@@ -1963,7 +2055,7 @@ function flowNode(F,n,at,near){
       if(!n.named) row('App name','not set; <span class="mono">appName=</span> in the connection string names it');
     }
   } else if(n.kind==='router'){
-    sub=`<span class="mb b-mongos">mongos</span> ${n.id==='mongos'?'':esc(n.id)}`; third=rates('reads','writes');
+    sub=`<span class="mb b-mongos">mongos</span> ${n.id==='mongos'?'':esc(flowRouterName(n)?n.host:n.id)}`; third=rates('reads','writes');
     row('Version',l.version&&'v'+esc(l.version)); row('Uptime',l.version&&flowSpan(l.uptime));
     row('Connections',l.version&&`${l.connections} of ${l.connections+l.available}`); row('Clients',clients(l.clients||[])); row('Error',l.error&&esc(l.error));
     buttons.push(jump('Status','📊','ssTargetURI','serverStatus'),jump('Ops','⚡','opTargetURI','currentOp'));
@@ -1984,12 +2076,13 @@ function flowNode(F,n,at,near){
     sub=`<span class="mb ${badge}">${esc(m.state)}</span> <span title="${esc(notes)}">${esc(notes)}</span>`;
     third=data?(m.state==='PRIMARY'||m.state==='STANDALONE'?rates('reads','writes'):rates('reads')):'';
     row('Version',l.version&&'v'+esc(l.version));
+    row('Kubernetes node',esc(m.tags?.nodeName||''));
     if(m.known){row('Priority',m.priority);row('Votes',m.votes);if(!arbiter){row('Hidden',m.hidden);row('Delay',m.delay+' s');}}
     row('Uptime',m.uptime?flowSpan(m.uptime):''); row('Syncs from',esc(short(m.source)));
     row('Data',m.behind!==null&&m.behind!==undefined?flowBehind(m):''); row('Applies',m.source&&l.version&&flowRate(l.applied)+' ops/s');
     row('Connections',l.version&&`${l.connections} of ${l.connections+l.available}`);
     row(F.routers.length?'Direct clients':'Clients',clients(l.clients||[]));
-    row('Tags',Object.entries(m.tags||{}).map(([k,v])=>esc(k+'='+v)).join('<br>')); row('Error',l.error&&esc(l.error));
+    row('Tags',Object.entries(m.tags||{}).filter(([k])=>k!=='nodeName').map(([k,v])=>esc(k+'='+v)).join('<br>')); row('Error',l.error&&esc(l.error));
     if(data) buttons.push(jump('Status','📊','ssTargetURI','serverStatus'),jump('Ops','⚡','opTargetURI','currentOp'));
     if(m.known&&!arbiter&&!VIEW_ONLY) buttons.push(`<button onclick="openEdit(${jsArg({id:m.id,host:m.host,priority:m.priority,hidden:m.hidden,votes:m.votes,delay:m.delay,rsUri:n.set.uri})})" class="btn-sm text-xs flex-1"><i class="ico">✏️ </i>Edit</button>`);
   }
@@ -2609,7 +2702,7 @@ async function currentOp(filter){
           <button onclick="opToggleView('group')" class="btn-sm ${opView==='group'?'btn-active':''}">Group by Host</button>
         </div>
       </div>
-      <div id="opTableWrap">${opView==='group' ? buildOpGroupTable() : buildOpTable()}</div>
+      <div id="opTableWrap" class="overflow-x-auto">${opView==='group' ? buildOpGroupTable() : buildOpTable()}</div>
     </div>
     ${jsonCard('opRaw',d,1,'db.adminCommand({$currentOp:{allUsers:true,idleConnections:true,localOps:true}})')}
   </div>`);
@@ -4204,7 +4297,7 @@ async function oplogStats(){
     const barCol = usedPct < 60 ? 'var(--mg)' : usedPct < 85 ? 'var(--amber)' : 'var(--red)';
 
     const memberRows = (rs.members||[]).map(m => `<tr>
-      <td class="mono text-xs">${esc(m.host)}</td>
+      <td class="mono text-xs">${hostSpan(m.host)}</td>
       <td><span class="mb ${({PRIMARY:'b-PRIMARY',SECONDARY:'b-SECONDARY',ARBITER:'b-ARBITER'})[m.state]||'b-DOWN'}">${esc(m.state)}</span></td>
       <td class="mono text-xs text-gray-300">${m.optimeTS?oplogFmtUnix(m.optimeTS):'—'}
         ${m.optimeTS?`<div class="text-gray-600">ts ${m.optimeTS}</div>`:''}</td>
@@ -4649,7 +4742,7 @@ async function loadMongots(){
   if(!st.error) _mongots=st.mongots||[];
   return st;
 }
-function mongotOptions(){return (_mongots||[]).map(m=>({uri:'mongot:'+m.address,label:'mongot · '+m.address,role:'mongot'}));}
+function mongotOptions(){return (_mongots||[]).map(m=>({uri:'mongot:'+m.address,label:'mongot · '+hostShort(m.address),role:'mongot'}));}
 function searchBytes(b){return b<1024?Math.round(b)+' B':memFmt(b);}
 function searchLag(ms){return ms<1000?Math.round(ms)+' ms':(ms/1000).toFixed(1)+' s';}
 function mongotBadge(m){
@@ -4659,7 +4752,11 @@ function mongotBadge(m){
   return m.grpcError?'<span class="mb b-warn">not reachable</span>':'<span class="mb b-warn">health unknown</span>';
 }
 function mongotNoMetrics(m){
-  return `<div class="text-xs text-gray-500">No metrics: ${esc(m.metricsPort.error||'')}.<br>Set <span class="mono">metrics.address</span> in mongot.yml to an address MClusterAdmin can reach, or enter the port with “Ports…”.</div>`;
+  // In Kubernetes, an operator writes mongot.yml and has metrics off by default.
+  const how=/\.svc[.:]/.test(m.address)
+    ?`Percona Operator for MongoDB has them off by default. Set <span class="mono">metrics.enabled: true</span> in <span class="mono">spec.search.configuration</span> of the PerconaServerMongoDB resource`
+    :`Set <span class="mono">metrics.address</span> in mongot.yml to an address MClusterAdmin can reach`;
+  return `<div class="text-xs text-gray-500">No metrics: ${esc(m.metricsPort.error||'')}.<br>${how}, or enter the port with “Ports…”.</div>`;
 }
 
 async function searchMgmt(){
@@ -4734,7 +4831,7 @@ function searchBody(st,ix){
         <span class="ml-auto flex gap-2" data-noexport>${x?`<button onclick="setMemURI(${jsArg('mongot:'+m.address)})" class="btn-xs">Memory</button>`:''}
           <button onclick="editMongotPorts(${jsArg(m.address)},${m.healthPort.port||0},${m.metricsPort.port||0})" class="btn-xs">Ports…</button></span></div>
       <div class="p-4 space-y-4">
-        <div class="text-xs text-gray-500">Used by ${m.nodes.map(n=>`<span class="mono text-gray-300">${esc(n)}</span>`).join(', ')}</div>
+        <div class="text-xs text-gray-500">Used by ${m.nodes.map(n=>`<span class="mono text-gray-300">${hostSpan(n)}</span>`).join(', ')}</div>
         ${m.grpcError?`<div class="text-xs text-yellow-400">Not reachable from MClusterAdmin: ${esc(m.grpcError)}. mongod may still reach it.</div>`:''}
         ${m.healthPort.error?`<div class="text-xs text-gray-500">No health check: ${esc(m.healthPort.error)}</div>`:''}
         ${x?`<div class="grid grid-cols-2 gap-5">${bar('Java heap',x.heapUsed,x.heapMax,90)}${bar('Disk of the index data',x.diskTotal-x.diskFree,x.diskTotal,90)}</div>
@@ -4770,6 +4867,7 @@ function searchBody(st,ix){
       <td class="mono text-xs text-right ${lagMs>10000?'text-yellow-400':''}">${lagMs===null?'—':searchLag(lagMs)}</td>
       <td class="mono text-xs text-right">${num(q)}${f?` <span class="text-red-400">${f} failed</span>`:''}</td>
       <td class="whitespace-nowrap" data-noexport>${searchIndexButtons(n)}</td></tr>
+    ${searchPendingRow(i,st.mongots,beats)}
     <tr id="${id}" class="op-detail"><td colspan="9" class="bg-panel-inner"><div class="space-y-2">${detail}
       <pre class="mono text-xs text-gray-400 overflow-x-auto">${esc(JSON.stringify(i.definition,null,2))}</pre></div></td></tr>`;
   }).join('');
@@ -4791,6 +4889,31 @@ function searchBody(st,ix){
         <thead><tr><th>Collection</th><th>Index</th><th>Type</th><th>Status</th>${right('Documents')}${right('Size')}${right('Lag')}${right('Queries')}<th data-noexport></th></tr></thead>
         <tbody>${rows||'<tr><td colspan="9" class="text-center text-gray-600 py-6">No search indexes</td></tr>'}</tbody></table></div>`}
     </div>`;
+}
+
+// Why an index is not built yet. The server does not tell: these are conclusions from the metrics and heartbeats of the mongots.
+function searchPendingRow(i,mongots,beats){
+  if(i.status==='READY') return '';
+  const why=new Map(), add=(who,text)=>why.set(text,[...(why.get(text)||[]),who]);
+  for(const m of mongots){
+    // An index in use whose new version waits counts as well: its status is BUILDING.
+    const text=m.metrics?.indexes?.[i.id]?.pending;
+    if(text) add(m.address,text);
+  }
+  if(i.status==='PENDING'){
+    const known=mongots.every(m=>m.metrics?.indexes?.[i.id]);
+    for(const h of beats.filter(h=>!h.shutdown&&h.ageSecs!==undefined)){
+      const own=i.servers.find(v=>v.server===h.server), min=Math.round(h.ageSecs/60);
+      if(h.ageSecs>60&&own?.status==='PENDING')
+        add('mongot '+h.server,`No heartbeat for ${min<2?Math.round(h.ageSecs)+' s':min+' min'}: it is down or cannot reach the cluster. Its last status counts until it is back, or for 2 hours.`);
+      else if(h.ageSecs<=60&&!own&&!known) add('mongot '+h.server,'Has not reported this index yet. mongots report every 30 s.');
+    }
+    if(!why.size) add('',mongots.every(m=>m.metrics)?'No mongot is waiting to build it any more. The status follows within 30 s.'
+      :'The reason would be in the metrics of mongot, which MClusterAdmin cannot read.');
+  }
+  if(!why.size) return '';
+  return `<tr><td colspan="9" class="text-xs text-yellow-400">${[...why].map(([text,who])=>
+    `<div>${who[0]?`<span class="mono">${who.map(esc).join(', ')}</span>: `:''}${esc(text)}</div>`).join('')}</td></tr>`;
 }
 
 function searchStatusBadge(i){
@@ -6090,7 +6213,7 @@ async function securityStatus(){
   const memberRows=nodes.map(n=>{
     if(n.error){
       return `<tr>
-        <td class="mono text-xs">${esc(n.host||n.id)}</td>
+        <td class="mono text-xs">${hostSpan(n.host||n.id)}</td>
         <td>${roleBadge(n.role)}</td>
         <td class="text-xs text-red-400" colspan="6"><i class="ico-only" data-t="⚠&#xFE0E;">⚠️</i> ${esc(n.error)}</td>
       </tr>`;
@@ -6102,7 +6225,7 @@ async function securityStatus(){
       ? `<span class="text-mg text-xs">${esc(n.tlsMode)}</span>`
       : `<span class="text-gray-600 text-xs">${esc(n.tlsMode||'—')}</span>`;
     return `<tr class="${n.authEnabled?'':'bg-red-900/10'}">
-      <td class="mono text-xs">${esc(n.host||n.id)}</td>
+      <td class="mono text-xs">${hostSpan(n.host||n.id)}</td>
       <td>${roleBadge(n.role)}</td>
       <td>${authCell}</td>
       <td class="mono text-xs text-gray-300">${esc(n.authorization)}</td>
@@ -6213,6 +6336,7 @@ function tmPush(hostId, metricKey, t, v) {
 
 // Human-readable Y-axis label (auto-scale to K/M)
 function tmFmtVal(v) {
+  if (Number.isNaN(v)) return '–';
   if (!isFinite(v) || v < 0) return '0';
   if (v >= 1e6) return (v/1e6).toFixed(1)+'M';
   if (v >= 1e3) return (v/1e3).toFixed(1)+'K';
@@ -6361,7 +6485,7 @@ function tmDraw(canvasId, metric, mi) {
 
     let first = true;
     for (let j = 0; j < s.times.length; j++) {
-      if (s.times[j] < tMin || s.times[j] > tMax) { first = true; continue; }
+      if (s.times[j] < tMin || s.times[j] > tMax || Number.isNaN(s.values[j])) { first = true; continue; }
       const x = PAD.l + (s.times[j] - tMin) / tRange * pw;
       const y = PAD.t + ph * (1 - Math.min(s.values[j], yTop) / yTop);
       first ? ctx.moveTo(x, y) : ctx.lineTo(x, y);
@@ -6373,8 +6497,8 @@ function tmDraw(canvasId, metric, mi) {
     if (!hidden) {
       // Filled dot at the latest sample within view
       let li = s.times.length - 1;
-      while (li > 0 && s.times[li] > tMax) li--;
-      if (s.times[li] >= tMin) {
+      while (li > 0 && (s.times[li] > tMax || Number.isNaN(s.values[li]))) li--;
+      if (s.times[li] >= tMin && !Number.isNaN(s.values[li])) {
         const lx = PAD.l + (s.times[li] - tMin) / tRange * pw;
         const ly = PAD.t + ph * (1 - Math.min(s.values[li], yTop) / yTop);
         ctx.beginPath(); ctx.arc(lx, ly, 3, 0, Math.PI*2);
@@ -6516,38 +6640,59 @@ function tmAttachZoom() {
 // every heavy section (wiredTiger, repl, tcmalloc, locks, metrics, …) that
 // we don't need — keeping each response to ~2–4 KB instead of ~300–500 KB.
 async function tmTick() {
-  if (tmInFlight) return; // skip if previous round still in progress
-  tmInFlight = true;
   const gen = tmGen;
   const sections = tmSections(tmSelMetrics); // e.g. "opcounters,connections"
-  try {
+  // A server that is down takes seconds to fail. It skips the rounds meanwhile,
+  // and does not hold up those of the others.
+  await Promise.all(tmSelHosts.filter(host => !tmBusy.has(host.id)).map(async host => {
+    tmBusy.add(host.id);
     const now = Date.now();
-    await Promise.all(tmSelHosts.map(async host => {
-      try {
-        const ss = await api('/api/server/metrics', {uri: host.uri, sections});
-        if (gen !== tmGen || ss.error) return; // stale or failed
-        for (const m of tmSelMetrics) {
-          const raw = tmExtract(ss, m);
-          if (raw === null) continue;
-          if (m.type === 'ctr') {
-            // Counter: compute per-second rate against previous sample
-            const prev = tmPrev[host.id]?.[m.key];
-            if (prev && prev.time < now) {
-              const dt   = (now - prev.time) / 1000;
-              const rate = Math.max(0, (raw - prev.value) / dt) * (m.scale || 1);
-              tmPush(host.id, m.key, now, rate);
-            }
-            if (!tmPrev[host.id]) tmPrev[host.id] = {};
-            tmPrev[host.id][m.key] = {value: raw, time: now};
-          } else {
-            // Gauge: use directly
-            tmPush(host.id, m.key, now, raw * (m.scale || 1));
+    let ss;
+    try { ss = await api('/api/server/metrics', {uri: host.uri, sections}); } catch(_) {}
+    if (gen !== tmGen) return; // stale
+    tmBusy.delete(host.id);
+    const silent = !ss || !!ss.error;
+    silent ? tmSilent.add(host.id) : tmSilent.delete(host.id);
+    tmMarkSilent();
+    if (silent) {
+      for (const m of tmSelMetrics) tmPush(host.id, m.key, now, NaN);
+      delete tmPrev[host.id]; // it may come back with its counters at 0
+    } else {
+      for (const m of tmSelMetrics) {
+        const raw = tmExtract(ss, m);
+        if (raw === null) continue;
+        if (m.type === 'ctr') {
+          // Counter: compute per-second rate against previous sample
+          const prev = tmPrev[host.id]?.[m.key];
+          if (prev && prev.time < now) {
+            const dt   = (now - prev.time) / 1000;
+            const rate = Math.max(0, (raw - prev.value) / dt) * (m.scale || 1);
+            tmPush(host.id, m.key, now, rate);
           }
+          if (!tmPrev[host.id]) tmPrev[host.id] = {};
+          tmPrev[host.id][m.key] = {value: raw, time: now};
+        } else {
+          // Gauge: use directly
+          tmPush(host.id, m.key, now, raw * (m.scale || 1));
         }
-      } catch(_) {}
-    }));
-    if (gen === tmGen) tmRedrawAll();
-  } finally { tmInFlight = false; }
+      }
+    }
+    tmRedrawSoon();
+  }));
+}
+
+// Tells in the legend which hosts do not answer
+function tmMarkSilent() {
+  tmSelHosts.forEach((h, i) => {
+    const badge = document.getElementById('tm-silent-'+i);
+    if (badge) badge.style.display = tmSilent.has(h.id) ? '' : 'none';
+  });
+}
+
+// Redraws once for all the answers that arrive within a frame
+let tmFrame=0;
+function tmRedrawSoon() {
+  if (!tmFrame) tmFrame = requestAnimationFrame(() => { tmFrame = 0; tmRedrawAll(); });
 }
 
 // ── Control functions ─────────────────────────────────────────────────────────
@@ -6574,7 +6719,7 @@ function tmStart() {
   // the new one.  tmHidden and tmZoom are also reset for a clean chart.
   tmSeries  = {}; tmPrev    = {};
   tmHidden  = new Set(); tmZoom = {};
-  tmInFlight = false;
+  tmBusy    = new Set(); tmSilent = new Set();
 
   tmRenderCharts();
   tmIntervalId = setInterval(() => tmTick(), Math.round(tmIntervalSecs * 1000));
@@ -6584,9 +6729,6 @@ function tmStart() {
 // Pause polling (called from Stop button or on page navigation)
 function tmStop() {
   clearInterval(tmIntervalId); tmIntervalId = null; tmRunning = false;
-  // Reset the in-flight flag so a future Resume isn't blocked by a tick that
-  // was abandoned mid-await when the interval was cleared.
-  tmInFlight = false;
   const ind = document.getElementById('tm-ind');
   if (ind) ind.outerHTML = `<span id="tm-ind" class="text-xs px-2 py-0.5 rounded-full border border-gray-700 text-gray-500">PAUSED</span>`;
   const btn = document.getElementById('tm-toggle-btn');
@@ -6597,8 +6739,8 @@ function tmStop() {
 function tmResume() {
   if (!tmSelMetrics.length || !tmSelHosts.length) return;
   tmRunning = true; tmGen++;
-  // Ensure any abandoned in-flight tick can't block the first new tick.
-  tmInFlight = false;
+  // Requests abandoned when the page was left must not block the first tick.
+  tmBusy = new Set();
   // Discard stale counter baselines — the pause gap would produce a misleading
   // rate spike (or near-zero rate for long pauses) on the first tick.
   // The first tick after resume simply records a fresh baseline and skips
@@ -6641,6 +6783,7 @@ function tmRenderCharts() {
         style="border:1px solid color-mix(in srgb,${col} 25%,transparent);background:color-mix(in srgb,${col} 7%,transparent);color:var(--fg-soft)">
       <span id="tm-dot-${i}" style="width:9px;height:9px;border-radius:50%;background:${col};flex-shrink:0;display:inline-block"></span>
       ${esc(h.label)}
+      <span id="tm-silent-${i}" class="mb b-warn" style="${tmSilent.has(h.id)?'':'display:none'}">no answer</span>
     </button>`;
   }).join('');
 
@@ -6729,7 +6872,7 @@ async function trafficMonitor() {
   // fall back to RS-level nodes if member enumeration hasn't completed yet.
   const indivHosts = memberNodes
     .filter(m => m.role !== 'arbiter')
-    .map((m, i) => { const host=m.id.split('/')[1]||m.id; const label=m.rs?`${m.rs}/${host}`:host; return {id:m.id, uri:injectCredsIntoUri(m.uri), label, role:m.role}; });
+    .map(m => ({id:m.id, uri:injectCredsIntoUri(m.uri), label:memberLabel(m), role:m.role}));
 
   const rsHosts = indivHosts.length === 0
     ? rsNodesList().map(n => ({id:n.id, uri:injectCredsIntoUri(n.uri), label:n.id, role:n.role}))
@@ -8318,7 +8461,7 @@ async function openReport(){
   };
 }
 if (document.getElementById('engine')) openReport();
-else restoreSession();
+else start();
 </script>
 </body>
 </html>

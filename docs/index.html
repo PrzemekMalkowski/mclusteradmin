@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MClusterAdmin, an admin panel for MongoDB</title>
+<meta name="description" content="A single-binary web admin panel for MongoDB replica sets and sharded clusters. Open an example report of a whole cluster in your browser.">
+<link rel="canonical" href="https://przemekmalkowski.github.io/mclusteradmin/">
+<meta property="og:type" content="website">
+<meta property="og:title" content="MClusterAdmin, an admin panel for MongoDB">
+<meta property="og:description" content="Replica sets and sharded clusters, from one connection string. With example reports to click through.">
+<meta property="og:url" content="https://przemekmalkowski.github.io/mclusteradmin/">
+<meta property="og:image" content="https://przemekmalkowski.github.io/mclusteradmin/screenshots/report-kubernetes-dark.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🍃</text></svg>">
+<script>
+// Before first paint, so the page never flashes in the wrong theme.
+(() => { let t; try { t = localStorage.getItem('mca-theme'); } catch(_) {}
+  document.documentElement.dataset.theme = t === 'light' || t === 'dark' ? t : matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; })();
+</script>
+<style>
+/* The colors are those of the app, see templates/index.html */
+:root{color-scheme:dark;--sans:system-ui,sans-serif;--mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,monospace;
+  --bg:#0d1117;--fg:#e6edf3;--panel:#161b22;--border:#30363d;--hover:#21262d;--soft:#9aa4af;
+  --mg:#2bd9a0;--mg-dark:#1fbd88;--on-mg:#000;--amber:#d29922;--amber-bg:#3d2e00;}
+:root[data-theme=light]{color-scheme:light;
+  --bg:#f3f5f8;--fg:#1f2328;--panel:#fff;--border:#d0d7de;--hover:#eaeef2;--soft:#57606a;
+  --mg:#08734f;--mg-dark:#065a3e;--on-mg:#fff;--amber:#835500;--amber-bg:#fff1c9;}
+*{box-sizing:border-box;}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%;}
+body{margin:0;background:var(--bg);color:var(--fg);font:1rem/1.6 var(--sans);}
+.wrap{max-width:1200px;margin:0 auto;padding:0 24px;}
+a{color:var(--mg);text-underline-offset:3px;}
+a:focus-visible,button:focus-visible{outline:2px solid var(--mg);outline-offset:3px;border-radius:4px;}
+img{display:block;width:100%;height:auto;}
+h1,h2,h3{line-height:1.2;text-wrap:balance;margin:0;}
+p{margin:0;max-width:66ch;text-wrap:pretty;}
+code{font-family:var(--mono);font-size:.9em;}
+
+header{border-bottom:1px solid var(--border);background:var(--panel);}
+header .wrap{display:flex;align-items:center;gap:20px;min-height:60px;}
+.brand{font-weight:700;font-size:1.15rem;margin-right:auto;white-space:nowrap;}
+.brand b{color:var(--mg);}
+header a{color:var(--soft);text-decoration:none;}
+header a:hover{color:var(--fg);}
+#themeBtn{border:1px solid var(--border);border-radius:6px;background:none;color:var(--fg);font-size:1rem;line-height:1;padding:8px 10px;cursor:pointer;}
+#themeBtn:hover{background:var(--hover);}
+
+.intro{padding-top:64px;padding-bottom:56px;}
+h1{font-size:clamp(2rem,4.6vw,3.1rem);font-weight:700;letter-spacing:-.02em;max-width:20ch;}
+.intro p{margin-top:18px;font-size:1.125rem;color:var(--soft);max-width:60ch;}
+.actions{display:flex;flex-wrap:wrap;gap:12px;margin-top:28px;}
+.btn{display:inline-block;padding:10px 18px;border-radius:6px;border:1px solid var(--border);color:var(--fg);font-weight:600;text-decoration:none;}
+.btn:hover{background:var(--hover);}
+.btn-main{background:var(--mg);border-color:var(--mg);color:var(--on-mg);}
+.btn-main:hover{background:var(--mg-dark);border-color:var(--mg-dark);}
+
+section{border-top:1px solid var(--border);padding:56px 0;}
+h2{font-size:1.75rem;letter-spacing:-.01em;}
+h2+p{margin-top:12px;color:var(--soft);}
+
+.report{display:grid;grid-template-columns:minmax(0,1.55fr) minmax(0,1fr);gap:40px;align-items:start;margin-top:48px;}
+.report+.report{margin-top:72px;}
+.shot{display:block;border:1px solid var(--border);border-radius:10px;overflow:hidden;background:var(--bg);}
+.shot:hover{border-color:var(--mg);}
+[data-theme=dark] .on-light,[data-theme=light] .on-dark{display:none;}
+h3{font-size:1.3rem;}
+.report h3+p{margin-top:10px;}
+.meta{margin-top:10px;font-size:.9rem;color:var(--soft);}
+.finds{list-style:none;margin:22px 0 24px;padding:0;border-bottom:1px solid var(--border);}
+.finds a{display:block;padding:11px 0;border-top:1px solid var(--border);color:var(--fg);text-decoration:none;line-height:1.45;}
+.finds b{display:block;font-weight:600;}
+.finds span{display:block;color:var(--soft);font-size:.94rem;text-wrap:balance;}
+.finds a:hover b{color:var(--mg);text-decoration:underline;}
+
+.tiles{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:24px;margin-top:36px;}
+.tiles figure{margin:0;}
+.tiles img{aspect-ratio:4/3;object-fit:cover;object-position:top;}
+figcaption{margin-top:12px;font-size:.94rem;line-height:1.5;color:var(--soft);text-wrap:pretty;}
+figcaption b{display:block;color:var(--fg);}
+
+.run{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:40px;margin-top:36px;}
+.run p{margin-top:8px;color:var(--soft);}
+pre{margin:16px 0 0;padding:16px;background:var(--panel);border:1px solid var(--border);border-radius:8px;overflow-x:auto;font:.875rem/1.65 var(--mono);}
+pre i{font-style:normal;color:var(--soft);}
+.note{margin-top:36px;padding:14px 18px;border-radius:8px;background:var(--amber-bg);max-width:none;}
+.note b{color:var(--amber);}
+
+footer{border-top:1px solid var(--border);color:var(--soft);font-size:.9rem;}
+footer .wrap{display:flex;flex-wrap:wrap;gap:8px 24px;padding-top:24px;padding-bottom:40px;}
+footer span{margin-right:auto;}
+footer a{color:inherit;}
+footer a:hover{color:var(--fg);}
+
+@media (max-width:960px){
+  .report{grid-template-columns:minmax(0,1fr);gap:24px;}
+  .tiles{grid-template-columns:repeat(2,minmax(0,1fr));}
+}
+@media (max-width:680px){
+  .wrap{padding:0 16px;}
+  .intro{padding-top:40px;padding-bottom:40px;}
+  section{padding:40px 0;}
+  .run{grid-template-columns:minmax(0,1fr);}
+}
+@media (max-width:460px){.tiles{grid-template-columns:minmax(0,1fr);}}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto;}}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap">
+    <span class="brand">🍃 MCluster<b>Admin</b></span>
+    <a href="https://github.com/PrzemekMalkowski/mclusteradmin">GitHub</a>
+    <button id="themeBtn" type="button" aria-label="Switch between light and dark">🌓</button>
+  </div>
+</header>
+
+<main>
+  <div class="wrap intro">
+    <h1>An admin panel for MongoDB clusters</h1>
+    <p>MClusterAdmin is one small binary with a web UI. Give it a connection string, and it finds the routers, shards and replica set members by itself. It needs no agents and no SSH access.</p>
+    <div class="actions">
+      <a class="btn btn-main" href="#reports">See an example cluster</a>
+      <a class="btn" href="#run">Run it on yours</a>
+    </div>
+  </div>
+
+  <section id="reports">
+    <div class="wrap">
+      <h2>Example reports</h2>
+      <p>MClusterAdmin can save what it shows about a cluster as a single HTML file. These two are from test clusters under load. Click through them as you would in the live UI; they open in a new tab.</p>
+
+      <article class="report">
+        <a class="shot" href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html" target="_blank" rel="noopener" aria-label="Open the Kubernetes report">
+          <img class="on-dark" src="screenshots/report-kubernetes-dark.png" width="1548" height="1047" alt="Topology of the cluster: three applications, two routers, and two shards with a primary, two secondaries and a mongot each">
+          <img class="on-light" src="screenshots/report-kubernetes-light.png" width="1548" height="1047" alt="Topology of the cluster: three applications, two routers, and two shards with a primary, two secondaries and a mongot each">
+        </a>
+        <div>
+          <h3>An online shop on Kubernetes</h3>
+          <p>Two shards with three members each, run by Percona Operator for MongoDB, with text and vector search.</p>
+          <p class="meta">Percona Server for MongoDB 8.3.18-6, 29 December 2026</p>
+          <ul class="finds">
+            <li><a href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html#13.0" target="_blank" rel="noopener"><b>🐢 Slow Queries</b><span>Queries on <code>shop.orders</code> read about 70,000 documents to return 10</span></a></li>
+            <li><a href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html#11.0" target="_blank" rel="noopener"><b>🔎 Search (mongot)</b><span>A text and a vector index, with their size, lag and number of queries</span></a></li>
+            <li><a href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html#6.3" target="_blank" rel="noopener"><b>🧠 Memory</b><span>A primary, measured against the memory limit of its container</span></a></li>
+            <li><a href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html#16.0" target="_blank" rel="noopener"><b>🔐 Security Status</b><span>All 11 servers require a login and use x509 among themselves</span></a></li>
+          </ul>
+          <a class="btn" href="mclusteradmin-shop-mongos_27017-2026-12-29-2158.html" target="_blank" rel="noopener">Open the Kubernetes report</a>
+        </div>
+      </article>
+
+      <article class="report">
+        <a class="shot" href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html" target="_blank" rel="noopener" aria-label="Open the single-host report">
+          <img class="on-dark" src="screenshots/report-local-dark.png" width="1986" height="1218" loading="lazy" alt="Topology of the cluster: two clients, one router, two shards with a primary, a secondary, an arbiter and a mongot each, and a config server">
+          <img class="on-light" src="screenshots/report-local-light.png" width="1986" height="1218" loading="lazy" alt="Topology of the cluster: two clients, one router, two shards with a primary, a secondary, an arbiter and a mongot each, and a config server">
+        </a>
+        <div>
+          <h3>A sharded cluster on one host</h3>
+          <p>Two shards with an arbiter each, one router, and a vector index, all on one machine.</p>
+          <p class="meta">Percona Server for MongoDB 9.0.9-2, 28 December 2026</p>
+          <ul class="finds">
+            <li><a href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html#6.4" target="_blank" rel="noopener"><b>🧠 Memory</b><span>A heap profile with call stacks: which part of the server holds the memory</span></a></li>
+            <li><a href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html#11.0" target="_blank" rel="noopener"><b>🔎 Search (mongot)</b><span>A vector index with 102,437 documents, up to date with the cluster</span></a></li>
+            <li><a href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html#8.0" target="_blank" rel="noopener"><b>🗄️ Database Stats</b><span>Which shard holds the data of each database</span></a></li>
+            <li><a href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html#2.0" target="_blank" rel="noopener"><b>⚙️ RS Configuration</b><span>Priorities and votes of a replica set with an arbiter</span></a></li>
+          </ul>
+          <a class="btn" href="mclusteradmin-127.0.0.1_29016-2026-12-28-1454.html" target="_blank" rel="noopener">Open the single-host report</a>
+        </div>
+      </article>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>Only in the live UI</h2>
+      <p>A report is a snapshot. Connected to a cluster, MClusterAdmin also shows what happens right now and can make changes, unless you start it with <code>--view-only</code>.</p>
+      <div class="tiles">
+        <figure><a class="shot" href="screenshots/live_traffic.png"><img src="screenshots/live_traffic.png" style="object-position:left top" loading="lazy" alt="Charts of inserts, queries and updates per second"></a><figcaption><b>Live Traffic</b>Operations, connections and network of several servers, every second if you like</figcaption></figure>
+        <figure><a class="shot" href="screenshots/ops.png"><img src="screenshots/ops.png" style="object-position:right top" loading="lazy" alt="List of running operations, each with a Kill button"></a><figcaption><b>Current Ops</b>Find the operation that is in the way, and kill it or a whole group</figcaption></figure>
+        <figure><a class="shot" href="screenshots/query_explain.png"><img src="screenshots/query_explain.png" loading="lazy" alt="Execution plan of a query on two shards"></a><figcaption><b>Query Explain</b>From a slow query to its plan on every shard with one click</figcaption></figure>
+        <figure><a class="shot" href="screenshots/edit_user.png"><img src="screenshots/edit_user.png" loading="lazy" alt="Form to create a user on the cluster or on single shards"></a><figcaption><b>Users &amp; Roles</b>Create users for the cluster or for single shards, and copy them between shards</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="run">
+    <div class="wrap">
+      <h2>Run it on your cluster</h2>
+      <p>Download the binary for Linux, macOS or Windows from the <a href="https://github.com/PrzemekMalkowski/mclusteradmin/releases/latest">latest release</a>. It works with MongoDB 4.2 and later.</p>
+      <div class="run">
+        <div>
+          <h3>Web UI</h3>
+          <p>Start it, open the page, and paste your connection string.</p>
+<pre tabindex="0"><code>./mca --view-only
+<i># then open http://localhost:8787</i></code></pre>
+        </div>
+        <div>
+          <h3>Report</h3>
+          <p>Writes one HTML file, like the examples above, and exits.</p>
+<pre tabindex="0"><code>export MONGODB_URI='mongodb://user:password@host:27017/'
+./mca --report</code></pre>
+        </div>
+      </div>
+      <p style="margin-top:28px">For a team, it can run <a href="https://github.com/PrzemekMalkowski/mclusteradmin#kubernetes">in Kubernetes</a> next to the cluster. Connection passwords are left out of reports, but queries and log lines are in them, so look through a report before you share it.</p>
+      <p class="note"><b>MClusterAdmin is in beta.</b> Try it in a safe environment first, and expect changes between versions.</p>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>MClusterAdmin is free software under the <a href="https://www.gnu.org/licenses/gpl-3.0">GPL v3</a></span>
+    <a href="https://github.com/PrzemekMalkowski/mclusteradmin#readme">Documentation</a>
+    <a href="https://github.com/PrzemekMalkowski/mclusteradmin/blob/master/CHANGELOG.md">Changelog</a>
+    <a href="https://github.com/PrzemekMalkowski/mclusteradmin/issues">Issues</a>
+  </div>
+</footer>
+
+<script>
+document.getElementById('themeBtn').onclick = () => {
+  const root = document.documentElement, t = root.dataset.theme === 'light' ? 'dark' : 'light';
+  root.dataset.theme = t;
+  try { localStorage.setItem('mca-theme', t); } catch(_) {}
+};
+</script>
+</body>
+</html>

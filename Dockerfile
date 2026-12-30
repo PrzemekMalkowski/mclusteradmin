@@ -47,6 +47,10 @@ WORKDIR /data
 #   --key <path>        Path to TLS private key PEM        (default: mca.key)
 #   --debug             Enable server-side debug logging
 #   --view-only         Read-only mode — all write operations disabled
+#   --connect <uri>     Web UI for one cluster, needs the next two; see
+#                       "Kubernetes" in the README
+#   --password-file <f> The password for --connect, such as a mounted Secret
+#   --tokens <dir>      Sign-in with a token per person, a file for each
 #   --report            Write a report on a cluster instead of serving the UI,
 #                       see "Report mode" in the README. The connection string
 #                       can come from the environment variable MONGODB_URI

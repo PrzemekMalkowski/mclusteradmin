@@ -45,6 +45,8 @@ func handleAllRsStatus(w http.ResponseWriter, r *http.Request) {
 		URI     string                 `json:"uri"`
 		Data    map[string]interface{} `json:"data,omitempty"`
 		Error   string                 `json:"error,omitempty"`
+		Nodes   map[string]string      `json:"nodes,omitempty"`  // Kubernetes node by member, where the tags tell
+		Shared  []sharedNode           `json:"shared,omitempty"` // those that run several members
 	}
 
 	var mu sync.Mutex
@@ -78,7 +80,12 @@ func handleAllRsStatus(w http.ResponseWriter, r *http.Request) {
 				} else {
 					rr.ShardID = extractShardID(u)
 				}
+				trustMembers(res)
 				rr.Data = res
+				// Only the configuration has the tags of the members.
+				if cfg, err := runCmd(finalURI, "admin", bson.D{{Key: "replSetGetConfig", Value: 1}}); err == nil {
+					rr.Nodes, rr.Shared = kubernetesNodes(toMap(cfg["config"]))
+				}
 			}
 			mu.Lock()
 			results = append(results, rr)
@@ -88,6 +95,56 @@ func handleAllRsStatus(w http.ResponseWriter, r *http.Request) {
 	wg.Wait()
 	sort.Slice(results, func(i, j int) bool { return results[i].ShardID < results[j].ShardID })
 	jsonOK(w, results)
+}
+
+// nodeTag is the member tag in which Percona Operator for MongoDB keeps the name
+// of the Kubernetes node that runs the member.
+const nodeTag = "nodeName"
+
+// sharedNode is a Kubernetes node that runs several members of a replica set.
+type sharedNode struct {
+	Node      string   `json:"node"`
+	Members   []string `json:"members"`
+	Voters    int      `json:"voters"`    // how many of these members vote
+	AllVoters int      `json:"allVoters"` // how many vote in the set
+	Critical  bool     `json:"critical"`  // without the node there is no majority, and so no primary
+}
+
+// kubernetesNodes tells on which Kubernetes node each member of a replica set
+// runs, and which nodes run more than one of them.
+func kubernetesNodes(cfg map[string]interface{}) (map[string]string, []sharedNode) {
+	nodes := map[string]string{}
+	byNode := map[string]*sharedNode{}
+	allVoters := 0
+	for _, v := range toSlice(cfg["members"]) {
+		m := toMap(v)
+		votes := 1
+		if n, ok := m["votes"]; ok {
+			votes = int(toInt64(n))
+		}
+		allVoters += votes
+		host, _ := m["host"].(string)
+		node, _ := toMap(m["tags"])[nodeTag].(string)
+		if host == "" || node == "" {
+			continue
+		}
+		nodes[host] = node
+		if byNode[node] == nil {
+			byNode[node] = &sharedNode{Node: node}
+		}
+		byNode[node].Members = append(byNode[node].Members, host)
+		byNode[node].Voters += votes
+	}
+	var shared []sharedNode
+	for _, n := range byNode {
+		if len(n.Members) > 1 {
+			n.AllVoters = allVoters
+			n.Critical = allVoters-n.Voters < allVoters/2+1
+			shared = append(shared, *n)
+		}
+	}
+	sort.Slice(shared, func(i, j int) bool { return shared[i].Node < shared[j].Node })
+	return nodes, shared
 }
 
 // ── RS Config ─────────────────────────────────────────────────────────────────

@@ -73,7 +73,7 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 ### Replica Set
 | Feature | Description |
 |---------|-------------|
-| **RS Status** | Member states, health, uptime, sync sources, election term |
+| **RS Status** | Member states, health, uptime, sync sources, election term; with Percona Operator for MongoDB also the Kubernetes node of each member, and a warning where members of one replica set share a node |
 | **RS Configuration** | Visual config graph, priority bars, vote map, timing settings, write concern |
 
 ### Sharded Cluster
@@ -105,7 +105,7 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 |---------|-------------|
 | **Collection Stats** | Count, data size, storage size, index size, shard key — across all collections in a DB |
 | **Index Management** | List indexes with usage counters, sizes, TTL, hidden/partial/sparse flags; drop indexes (shard-key index protection). Search and vector search indexes of the collection are listed too |
-| **Search (mongot)** | [Percona Search for MongoDB](https://docs.percona.com/percona-search-for-mongodb/): each `mongot` with its version, health, Java heap, disk, CPU, `$search` / `$vectorSearch` counts and latency, and the nodes that use it; all search and vector search indexes with status per `mongot`, documents, size, indexing lag and queries. Create, edit and drop search indexes |
+| **Search (mongot)** | [Percona Search for MongoDB](https://docs.percona.com/percona-search-for-mongodb/): each `mongot` with its version, health, Java heap, disk, CPU, `$search` / `$vectorSearch` counts and latency, and the nodes that use it; all search and vector search indexes with status per `mongot`, documents, size, indexing lag and queries, and for an index that stays `PENDING` the likely reason. Create, edit and drop search indexes |
 | **Oplog Stats** | Oplog size, usage %, document count, average entry size, retention window with a `tFirst → tLast` coverage timeline, average write rate (MB/h) and projected retention at capacity, per-member applied optime and replication lag, plus an on-demand per-collection write-volume breakdown of the recent oplog |
 
 ### Sharing
@@ -121,6 +121,7 @@ MClusterAdmin is **not** intended for viewing or editing data collections, there
 | **Users & Roles** | View, create, and delete users; assign/revoke roles; create and update custom roles with a privilege builder. In sharded clusters, **🔄 sync** any user or role to other shards — the modal queries each shard's presence first and pre-selects only the missing targets; for user sync you supply a password (MongoDB never returns the source SCRAM hash), for role sync only `privileges` and `inheritedRoles` are copied |
 | **Security Status** | Per-member authentication posture (whether access control is required) from `getCmdLineOpts` `security.authorization` — with keyFile / `clusterAuthMode` / TLS context — a prominent warning when any reachable node has no access control, plus authentication-mechanism usage counters (SCRAM-SHA-1/256, MONGODB-X509, etc.) from `serverStatus`. Works for standalone, replica set, and sharded clusters |
 | **Per-Shard Auth** | Prompt for shard-specific credentials when a shard has different auth from the mongos |
+| **Sign-in** | Optional: a token per person, and a connection to one cluster whose password never leaves the server. See [Kubernetes](#kubernetes) |
 | **Password Masking** | Connection URIs are masked in the browser UI — passwords are never displayed |
 
 ---
@@ -163,6 +164,186 @@ go build -o mca .
 ```
 
 Open your browser at `http://localhost:8787` (or `https://localhost:8787` if TLS is enabled).
+
+### Kubernetes
+
+The image `ghcr.io/przemekmalkowski/mclusteradmin` (amd64) runs as a pod next to the cluster, where it can reach every member by its internal name. Everyone who is to use it gets a token of their own, and nobody has to know the password of the cluster.
+
+Run all commands below in the namespace of the MongoDB cluster: add `-n <namespace>` to each, or set it once with `kubectl config set-context --current --namespace=<namespace>`.
+
+**1. Create the tokens**, in a Secret with one entry per person. The YAML in step 3 names only the Secret, so it can be kept in Git:
+
+```bash
+kubectl create secret generic mca-tokens \
+  --from-literal=anna="$(openssl rand -hex 32)" \
+  --from-literal=ben="$(openssl rand -hex 32)"
+
+# To hand Anna hers
+kubectl get secret mca-tokens -o jsonpath='{.data.anna}' | base64 -d
+```
+
+**2. Choose the MongoDB user** that MClusterAdmin connects with. Percona Operator for MongoDB has already created two that suit, on the routers and on every shard. Their passwords are in a Secret of the operator, so there is nothing to create:
+
+| User | Key of its password | What to expect |
+|------|---------------------|----------------|
+| `clusterMonitor` | `MONGODB_CLUSTER_MONITOR_PASSWORD` | Cannot change anything in MongoDB. Every page works, but whether a search index is `READY` or `PENDING`, and why, is not known, and users are not listed |
+| `databaseAdmin` | `MONGODB_DATABASE_ADMIN_PASSWORD` | Every page works. This user may write to all databases and even create a `root` user, so nothing but the view-only mode of MClusterAdmin keeps people from changes |
+
+The YAML below uses `clusterMonitor`. For a user of your own, or a cluster without the operator, see [below](#with-a-user-of-your-own).
+
+**3. Start MClusterAdmin.** First look up the host of your cluster and the name of that Secret, which need not match the name of the cluster:
+
+```bash
+kubectl get psmdb -o custom-columns='HOST:.status.host,SECRET:.spec.secrets.users'
+```
+
+Save this as `mclusteradmin.yaml`, and change the three lines marked with `# <-`. The file has two parts, separated by `---`: the Deployment runs MClusterAdmin, and the Service gives it a fixed address inside Kubernetes.
+
+```yaml
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mclusteradmin
+spec:
+  replicas: 1 # who is signed in is kept in memory
+  selector: {matchLabels: {app: mclusteradmin}}
+  template:
+    metadata:
+      labels: {app: mclusteradmin}
+    spec:
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532}
+      containers:
+        - name: mca
+          image: ghcr.io/przemekmalkowski/mclusteradmin:0.3.9
+          args:
+            - --connect=mongodb://clusterMonitor@my-cluster-name-mongos:27017/?authSource=admin # <- user, and HOST
+            - --password-file=/etc/mca/db/password
+            - --tokens=/etc/mca/tokens
+          ports: [{containerPort: 8787}]
+          readinessProbe: {tcpSocket: {port: 8787}}
+          securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+          volumeMounts:
+            - {name: db, mountPath: /etc/mca/db, readOnly: true}
+            - {name: tokens, mountPath: /etc/mca/tokens, readOnly: true}
+      volumes:
+        - name: db
+          secret:
+            secretName: my-cluster-name-secrets # <- SECRET
+            items: # only this password, as the Secret has those of all users
+              - {key: MONGODB_CLUSTER_MONITOR_PASSWORD, path: password} # <- key of the user
+        - {name: tokens, secret: {secretName: mca-tokens}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mclusteradmin
+spec:
+  selector: {app: mclusteradmin}
+  ports: [{port: 8787}]
+```
+
+One command creates both:
+
+```bash
+kubectl apply -f mclusteradmin.yaml
+kubectl rollout status deploy/mclusteradmin   # waits until it runs
+```
+
+If you prefer a file for each, split it at the `---` and apply them in any order. After a change to the file, run the same command again.
+
+If the pod stays in `ContainerCreating`, `kubectl describe pod -l app=mclusteradmin` tells why at the end. With `secret "…" not found`, the name of a Secret in the file is wrong, or it is in another namespace.
+
+**4. Open it.** Whoever has access to the namespace can use a port-forward, which needs no further setup. Leave it running and open `http://localhost:8787`:
+
+```bash
+kubectl port-forward svc/mclusteradmin 8787
+```
+
+**5. For people without `kubectl` (optional)**, add an Ingress on your internal network. It needs an Ingress controller in the cluster, and HTTPS, as the tokens would otherwise cross the network in clear text. Save this as `mclusteradmin-ingress.yaml`, and change `mca.example.internal` in both places to a name that leads to your Ingress controller:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: mclusteradmin
+spec:
+  tls:
+    - {hosts: [mca.example.internal], secretName: mca-cert}
+  rules:
+    - host: mca.example.internal
+      http:
+        paths:
+          - {path: /, pathType: Prefix, backend: {service: {name: mclusteradmin, port: {number: 8787}}}}
+```
+
+Then store the certificate for that name, and apply the file:
+
+```bash
+kubectl create secret tls mca-cert --cert=tls.crt --key=tls.key
+kubectl apply -f mclusteradmin-ingress.yaml
+```
+
+The page asks for the token and connects by itself. A sign-in ends when the browser is closed, after 12 hours, or when MClusterAdmin restarts.
+
+**Adding and removing people** needs no restart. Kubernetes passes the change on within a minute or two; who is removed is signed out then, and the others notice nothing. To replace a token, add the person again.
+
+```bash
+# Add Carla, then remove Ben
+kubectl patch secret mca-tokens -p "{\"stringData\":{\"carla\":\"$(openssl rand -hex 32)\"}}"
+kubectl patch secret mca-tokens --type=json -p '[{"op":"remove","path":"/data/ben"}]'
+```
+
+What to know about it:
+
+- **The password stays on the server.** The browser gets a placeholder instead, and MClusterAdmin uses the password only for hosts that it found in the cluster itself. A changed password in the Secret is picked up without a restart as well.
+- **Everyone sees the same.** All share one MongoDB user, so the log of MongoDB does not tell them apart; the log of MClusterAdmin (`kubectl logs deploy/mclusteradmin`) has who signed in, from where, and who called for a change. Queries with their values and log lines are visible to all of them.
+- **View-only is on** in this mode, for everyone. For administrators, run a second one with other tokens, `--view-only=false`, and a user that may make changes, such as `databaseAdmin`.
+- **Who may read Secrets** in the namespace can read all tokens and the password.
+
+Without `--connect`, `--password-file` and `--tokens`, everyone pastes a connection string of their own, for any cluster, and MClusterAdmin has no login: then keep the Service internal and put no Ingress in front of it. With `--tokens` alone there is a sign-in first.
+
+#### With Percona Operator for MongoDB
+
+Tested with version 1.23.1 of [the operator](https://docs.percona.com/percona-operator-for-mongodb/index.html):
+
+- **Host.** For a sharded cluster, use the Service of the routers, which is named after the cluster: `<cluster>-mongos:27017`. The shards, the config servers and all routers are found from there. Without sharding, use the Service of the replica set: `<cluster>-rs0:27017`. If MClusterAdmin runs in another namespace, add that of the cluster, as in `<cluster>-mongos.<namespace>:27017`, and copy the Secret with the password there, as a pod can only use those of its own namespace.
+- **Passwords.** When you change the password of `clusterMonitor` or `databaseAdmin` in the Secret, the operator sets it on the routers and shards, and MClusterAdmin picks it up within a minute or two. Until then, new connections can fail.
+- **Search.** The operator turns the metrics of `mongot` off. Without them, the Search and Memory pages show no heap, disk use or indexing lag, and most reasons why an index is `PENDING` are missing. To turn them on:
+
+  ```yaml
+  spec:
+    search:
+      configuration: |
+        metrics:
+          enabled: true
+  ```
+
+- **Shared nodes.** RS Status and Cluster Topology warn where several members of one replica set run on the same Kubernetes node, and tell whether the set could still elect a primary without that node. By default the operator does not schedule them like that; `affinity.antiAffinityTopologyKey: none` in the custom resource allows it.
+
+#### With a user of your own
+
+The [`madmin-ro`](#recommended-madmin-ro-user--read-only--monitoring-only) user sees the status of search indexes and still cannot change anything in MongoDB. It is also the one to use in a cluster without the operator. Store its password in a Secret:
+
+```bash
+kubectl create secret generic madmin-ro --from-literal=password="$(openssl rand -hex 24)"
+```
+
+In `mclusteradmin.yaml`, put `madmin-ro` into `--connect`, and use `secretName: madmin-ro` with `{key: password, path: password}`. Create the user with this password on a router and on the primary of every shard, and change the password there too when you change it. Where a shard does not have the user, MClusterAdmin asks everyone for another login for that shard.
+
+The operator can create the user, but in a sharded cluster only on the routers, not on the shards:
+
+```yaml
+spec:
+  users:
+    - name: madmin-ro
+      db: admin
+      passwordSecretRef: {name: madmin-ro, key: password}
+      roles:
+        - {name: clusterMonitor, db: admin}
+        - {name: readAnyDatabase, db: admin}
+        - {name: read, db: local}
+```
 
 ### Report mode
 
@@ -218,6 +399,9 @@ What cannot be recognized is a password of your application in a field with anot
 | `--key` | `mca.key` | Path to TLS private key file |
 | `--debug` | `false` | Enable server-side debug logging |
 | `--view-only` | `false` | Disable all write/mutating operations — destructive UI controls are hidden and the API returns `403` for any write attempt |
+| `--connect` | — | Make the web UI for one cluster, which it connects to by itself: the connection string, without a password. Needs `--tokens`, and turns on `--view-only` unless `--view-only=false` is given. See [Kubernetes](#kubernetes) |
+| `--password-file` | — | With `--connect`: file with the password of the user |
+| `--tokens` | — | Ask for a token before showing anything: directory with one file per person, named after them, with a token of at least 20 characters in it |
 | `--report` | `false` | Write everything about a cluster to an HTML file instead of starting the web UI |
 | `--uri` | `$MONGODB_URI` | With `--report`: connection string of the cluster |
 | `--output` | `mclusteradmin-<host>-<time>.html` | With `--report`: file to write, `-` for standard output |
@@ -367,6 +551,8 @@ mclusteradmin/
 ├── report.go       # --report: collects the answers of the API into one HTML file
 ├── prompt.go       # --report: asks for the credentials of a shard
 ├── redact.go       # Keeps passwords out of reports and exports
+├── signin.go       # --tokens: sign-in, and refusing requests from other websites
+├── cluster.go      # --connect: one cluster, with its password kept on the server
 ├── session.go      # Encrypts the connection a browser tab keeps for reloads
 ├── tls.go          # Self-signed certificate
 ├── bsonutil.go     # BSON to JSON conversion
@@ -396,6 +582,8 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 |----------|---------------|-------------|
 | `POST /api/ping` | `uri` | Test connectivity, returns latency in ms |
 | `POST /api/session/seal`, `/api/session/open` | JSON body; the `sealed` text | Encrypt and decrypt what the page needs to reconnect after a reload; the key is made at start and never leaves the process |
+| `POST /api/login`, `/api/logout` | `token`; — | With `--tokens`: sign in and out. Without a session, all others answer 401 |
+| `GET /api/me` | — | Who is signed in, and with `--connect` the connection string to use, with a placeholder for the password |
 | `POST /api/topology` | `uri` | Discover cluster topology (sharded / replica set / standalone) |
 
 ### Replica Set
@@ -438,7 +626,11 @@ All endpoints accept `POST` requests with `application/x-www-form-urlencoded` bo
 | `POST /api/search/update-index` | `uri`, `db`, `collection`, `name`, `definition` | Replace the definition of an index |
 | `POST /api/search/drop-index` | `uri`, `db`, `collection`, `name` | Drop a search index |
 
-MClusterAdmin learns the address of each `mongot` from `mongotHost` of the `mongod` and `mongos` processes. For health and metrics it connects to `mongot` directly, over HTTP: ports 8080 and 9946 as in Percona's documentation, or the two ports after the gRPC port, as set up by [mlaunch-go](https://github.com/PrzemekMalkowski/mlaunch-go). Other ports can be entered on the page. In `mongot.yml`, `healthCheck.address` and `metrics.address` have to be reachable from MClusterAdmin; with `localhost` they are not, unless both run on one host. Everything else works without them. The version comes from the explain output of a search that a `mongod` runs on `local.startup_log`; `mongot` logs it as a search without an index, once per start.
+MClusterAdmin learns the address of each `mongot` from `mongotHost` of the `mongod` and `mongos` processes. For health and metrics it connects to `mongot` directly, over HTTP: ports 8080 and 9946 as in Percona's documentation, or the two ports after the gRPC port, as set up by [mlaunch-go](https://github.com/PrzemekMalkowski/mlaunch-go). Other ports can be entered on the page. In `mongot.yml`, `healthCheck.address` and `metrics.address` have to be reachable from MClusterAdmin; with `localhost` they are not, unless both run on one host. In Kubernetes, see [above](#kubernetes) for how to turn the metrics on. Everything else works without them, except for most reasons why an index is `PENDING`.
+
+`mongot` gives no reason for `PENDING`. MClusterAdmin concludes it from the metrics (a build paused because of the disk, no server to sync from, a queue of builds, failed attempts) and from the heartbeats of the `mongot` processes. The percentages of disk use at which `mongot` pauses are its defaults; other values in `mongot.yml` are not visible from outside.
+
+The version comes from the explain output of a search that a `mongod` runs on `local.startup_log`; `mongot` logs it as a search without an index, once per start.
 
 ### Export
 
@@ -509,9 +701,10 @@ grep -m1 '^<script id="data"' export.html | sed 's/^[^>]*>//;s/<.*//' | base64 -
 
 MClusterAdmin is designed as an **internal / ops tool**. Before exposing it:
 
-- **Do not expose MClusterAdmin on a public interface** without authentication in front of it (e.g. reverse proxy with HTTP Basic Auth, VPN, or SSH tunnel).
+- **Do not expose MClusterAdmin on a public interface** without authentication in front of it (e.g. reverse proxy with HTTP Basic Auth, VPN, or SSH tunnel). `--tokens` is meant for an internal network.
 - Enable TLS (`--tls`) whenever the tool is accessed over an untrusted network.
-- MClusterAdmin does not implement its own login system — it relies on MongoDB's built-in access control via the connection URI.
+- By default MClusterAdmin has no login of its own and relies on the access control of MongoDB, via the connection string. With `--tokens` everyone signs in with a token of their own first, and with `--connect` they do not need a connection string: see [Kubernetes](#kubernetes), though both work anywhere. Use HTTPS with them.
+- Requests that a browser sends on behalf of another website are refused. A reverse proxy has to keep the `Host` header for that (in nginx, `proxy_set_header Host $http_host;`).
 - Use `--view-only` when granting access to operators or teams who need visibility into the cluster but must not be able to alter it. In this mode all destructive UI controls are hidden and every mutating API endpoint returns `403 Forbidden` regardless of the MongoDB user's own privileges.
 - All destructive operations (kill op, drop index, delete user/role, stop balancer) require explicit user action in the UI.
 - To survive a reload of the page, the connection is kept in the session storage of the browser tab, encrypted with a key that only the running MClusterAdmin process has. **Disconnect** removes it for good; closing the tab does too, unless the browser reopens the closed tab. The browser history holds host, database and collection names, but no credentials.

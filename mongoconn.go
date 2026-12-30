@@ -34,13 +34,20 @@ const defaultCmdTimeout = 15 * time.Second
 
 var (
 	clientsMu   sync.RWMutex
-	clients     = map[string]*mongo.Client{}
+	clients     = newClients()
 	clientDials singleflight.Group
 )
+
+func newClients() map[string]*mongo.Client { return map[string]*mongo.Client{} }
+
+func disconnect(c *mongo.Client) { _ = c.Disconnect(context.Background()) }
 
 // getClient returns the pooled client for a URI, connecting on first use.
 // Concurrent first requests for the same URI share one connection attempt.
 func getClient(uri string) (*mongo.Client, error) {
+	if cluster != nil && cluster.checkPassword() {
+		forgetClients()
+	}
 	clientsMu.RLock()
 	c, ok := clients[uri]
 	clientsMu.RUnlock()
@@ -66,6 +73,33 @@ func getClient(uri string) (*mongo.Client, error) {
 const ownAppName = "MClusterAdmin"
 
 func dialClient(uri string) (*mongo.Client, error) {
+	if cluster == nil {
+		c, err := dial(uri)
+		if err == nil {
+			clientsMu.Lock()
+			clients[uri] = c
+			clientsMu.Unlock()
+		}
+		return c, err
+	}
+	generation := cluster.passwordGeneration()
+	real, err := cluster.resolve(uri, true)
+	if err != nil {
+		return nil, err
+	}
+	c, err := dial(real)
+	if err != nil {
+		return nil, cluster.hide(err)
+	}
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
+	if generation == cluster.passwordGeneration() { // else it has the old password
+		clients[uri] = c
+	}
+	return c, nil
+}
+
+func dial(uri string) (*mongo.Client, error) {
 	opts := options.Client().
 		ApplyURI(uri).
 		SetServerSelectionTimeout(5 * time.Second).
@@ -89,12 +123,9 @@ func dialClient(uri string) (*mongo.Client, error) {
 	if err = c.Ping(ctx, readpref.PrimaryPreferred()); err != nil {
 		// Without this, the abandoned client keeps monitoring (and retrying)
 		// the unreachable hosts for as long as the process lives.
-		go func() { _ = c.Disconnect(context.Background()) }()
+		go disconnect(c)
 		return nil, fmt.Errorf("ping failed: %w", err)
 	}
-	clientsMu.Lock()
-	clients[uri] = c
-	clientsMu.Unlock()
 	return c, nil
 }
 

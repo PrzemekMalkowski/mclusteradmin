@@ -109,6 +109,90 @@ func TestApplyShardCredentials(t *testing.T) {
 	}
 }
 
+func TestKubernetesNodes(t *testing.T) {
+	// "a" is a member on node a, "a0" one without a vote, "-" one without the tag.
+	for _, c := range []struct{ members, want string }{
+		{"a b c", ""},
+		{"a a a", "a: 3 of 3 critical"},
+		{"a a b", "a: 2 of 3 critical"},
+		{"a a b c d", "a: 2 of 5"},
+		{"a a b b c", "a: 2 of 5, b: 2 of 5"},
+		{"a a a b c", "a: 3 of 5 critical"},
+		{"a a0 b c", "a: 1 of 3"},
+		{"a a0", "a: 1 of 1 critical"},
+		{"a a b b", "a: 2 of 4 critical, b: 2 of 4 critical"},
+		{"a - -", ""},
+		{"- - -", ""},
+		{"a", ""},
+	} {
+		var members []interface{}
+		tagged := 0
+		for i, s := range strings.Fields(c.members) {
+			m := map[string]interface{}{"host": fmt.Sprintf("h%d:27017", i), "votes": int32(1), "tags": map[string]interface{}{}}
+			if s != "-" {
+				m["tags"] = map[string]interface{}{"nodeName": s[:1], "podName": "p"}
+				tagged++
+			}
+			if strings.HasSuffix(s, "0") {
+				m["votes"] = int32(0)
+			}
+			members = append(members, m)
+		}
+		nodes, shared := kubernetesNodes(map[string]interface{}{"members": members})
+		var got []string
+		for _, n := range shared {
+			s := fmt.Sprintf("%s: %d of %d", n.Node, n.Voters, n.AllVoters)
+			if n.Critical {
+				s += " critical"
+			}
+			got = append(got, s)
+		}
+		if s := strings.Join(got, ", "); s != c.want || len(nodes) != tagged {
+			t.Errorf("%s: got %q and %d nodes, want %q and %d", c.members, s, len(nodes), c.want, tagged)
+		}
+	}
+	if nodes, shared := kubernetesNodes(nil); len(nodes)+len(shared) != 0 {
+		t.Errorf("without a configuration: %v %v", nodes, shared)
+	}
+}
+
+func TestNameMongos(t *testing.T) {
+	pods := []mongosCandidate{{id: "mongos-0", host: "shop-mongos-0:27017"}, {id: "mongos-1", host: "shop-mongos-1:27017"}}
+	at := func(address, name string) mongosAddress {
+		return mongosAddress{uri: "mongodb://" + address, port: extractPort(address), name: name}
+	}
+	for _, c := range []struct {
+		what       string
+		candidates []mongosCandidate
+		found      []mongosAddress
+		want       string
+	}{
+		{"named, whatever the order of the addresses", pods,
+			[]mongosAddress{at("10.0.0.1:27017", "shop-mongos-1:27017"), at("10.0.0.2:27017", "shop-mongos-0:27017")},
+			"shop-mongos-0=10.0.0.2:27017 shop-mongos-1=10.0.0.1:27017"},
+		{"no names told", pods, []mongosAddress{at("10.0.0.1:27017", ""), at("10.0.0.2:27017", "")},
+			"mongos-0=10.0.0.1:27017 mongos-1=10.0.0.2:27017"},
+		{"one name told, which the other must not take", pods, []mongosAddress{at("10.0.0.1:27017", ""), at("10.0.0.2:27017", "shop-mongos-0:27017")},
+			"shop-mongos-0=10.0.0.2:27017 mongos-1=10.0.0.1:27017"},
+		{"a name that config.mongos does not have", pods[:1], []mongosAddress{at("10.0.0.1:27017", "other:27017")}, "mongos-0=10.0.0.1:27017"},
+		{"an entry of a mongos that is gone", pods, []mongosAddress{at("10.0.0.1:27017", "shop-mongos-1:27017")}, "shop-mongos-1=10.0.0.1:27017"},
+		{"one that was reached by hostname is not listed again", []mongosCandidate{{id: "mongos-0", host: "a:27017", up: true}, {id: "mongos-1", host: "b:27017"}},
+			[]mongosAddress{at("10.0.0.1:27017", "a:27017"), at("10.0.0.2:27017", "b:27017")}, "b=10.0.0.2:27017"},
+		{"two on one host", []mongosCandidate{{id: "mongos-0", host: "a:27017"}, {id: "mongos-1", host: "a:27018"}},
+			[]mongosAddress{at("10.0.0.1:27018", "a:27018"), at("10.0.0.1:27017", "a:27017")}, "a:27017=10.0.0.1:27017 a:27018=10.0.0.1:27018"},
+		{"no names, by port", []mongosCandidate{{id: "mongos-0", host: "a:27017"}, {id: "mongos-1", host: "b:27018"}},
+			[]mongosAddress{at("10.0.0.1:27018", "")}, "mongos-1=10.0.0.1:27018"},
+	} {
+		var got []string
+		for _, n := range nameMongos(c.candidates, c.found) {
+			got = append(got, n.ID+"="+strings.TrimPrefix(n.URI, "mongodb://"))
+		}
+		if s := strings.Join(got, " "); s != c.want {
+			t.Errorf("%s: got %s, want %s", c.what, s, c.want)
+		}
+	}
+}
+
 func TestExplainableCommand(t *testing.T) {
 	for _, c := range []struct{ name, op, cmd, want string }{
 		{"command name first, sort order and types kept, session fields dropped", "query",
@@ -285,6 +369,51 @@ mongot_system_process_majorPageFaults_operations 42.0
 	}
 	if m.HeapUsed != 5 || m.HeapMax != 8.2e9 || m.VectorSearch.Count != 4 || m.Indexes["a"].Docs != 5 || m.Indexes["a"].LagMs != 0 {
 		t.Errorf("got %+v, index %+v", m, m.Indexes["a"])
+	}
+}
+
+// The lines are those of mongot 1.70.3 with builds paused, with no server to
+// sync from, and so on.
+func TestWhyPending(t *testing.T) {
+	const status = `mongot_index_stats_indexStatusCode{generationId_logString="a-f6-u%d-a0",indexFeatureVersion="4",indexId_logString="a",status="%s"} 1.0` + "\n"
+	const failed = `mongot_index_stats_indexing_initialSyncExceptions_total{generationId_logString="a-f6-u%d-a0",indexFeatureVersion="4",indexId_logString="a"} 2.0` + "\n"
+	const noOp = `mongot_replication_mongodb_manager{type="noOp"} 1.0` + "\n"
+	const recovered = `mongot_replication_mongodb_manager{type="noOp"} 0.0` + "\n" + `mongot_replication_mongodb_manager{type="normal"} 1.0` + "\n"
+	const queued = `mongot_initialsync_queue_queuedSyncs{indexType="search",replicationType="DEFAULT"} 1.0
+mongot_initialsync_queue_queuedSyncs{indexType="vector_search",replicationType="DEFAULT"} 2.0
+mongot_initialsync_queue_queuedSyncs{indexType="vector_search_auto_embedding",replicationType="AUTO_EMBEDDING"} 9.0
+mongot_initialsync_dispatcher_queuedSyncs{replicationType="DEFAULT"} 3.0` + "\n"
+	const building = `mongot_initialsync_dispatcher_inProgressSyncs{indexType="search",replicationType="DEFAULT"} 2.0` + "\n"
+	disk := func(used float64) string {
+		return fmt.Sprintf("mongot_system_disk_space_data_path_free_bytes %g\nmongot_system_disk_space_data_path_total_bytes 1000\n", 1000-10*used)
+	}
+	waits, waitsFailed := fmt.Sprintf(status, 0, "NOT_STARTED"), fmt.Sprintf(status+failed, 0, "NOT_STARTED", 0)
+	for _, c := range []struct{ name, metrics, want string }{
+		{"built", fmt.Sprintf(status, 0, "STEADY") + disk(87), ""},
+		{"building", fmt.Sprintf(status, 0, "INITIAL_SYNC") + disk(87), ""},
+		{"collection not on this shard", fmt.Sprintf(status, 0, "DOES_NOT_EXIST") + disk(87), ""},
+		{"disk over 85%", waitsFailed + recovered + disk(87), "Probably paused, as the disk is 87.0% full."},
+		{"disk over 85%, not tried yet", fmt.Sprintf(status, 0, "UNKNOWN") + disk(87), "Probably paused"},
+		{"disk freed, but not to 80%", waitsFailed + disk(83), "Probably paused, as the disk is 83.0% full."},
+		{"disk below the pause, no attempt failed", waits + disk(83), "mongot has not started"},
+		{"disk freed", waitsFailed + disk(70), "Failed attempts to build it: 2."},
+		{"no server to sync from", waits + noOp + disk(30), "mongot has no server to sync from."},
+		{"disk over 90%", waits + noOp + disk(92), "All indexing is paused, as the disk is 92.0% full."},
+		{"disk over 90% before", waits + noOp + disk(87), "mongot replicates nothing."},
+		{"queue", waits + recovered + queued + building + disk(30), "Waiting for its turn: 2 running, 3 queued."},
+		{"queue, not a full disk", waits + queued + building + disk(87), "Waiting for its turn"},
+		{"queue stopped", waits + queued + disk(30), "Queued, but mongot runs no builds."},
+		{"no disk metrics", waits, "mongot has not started"},
+		{"new version waits", fmt.Sprintf(status+failed+status, 0, "STEADY", 1, 1, "NOT_STARTED") + disk(83), "Probably paused"},
+		{"failures of the version in use", fmt.Sprintf(status+failed+status, 0, "STEADY", 0, 1, "NOT_STARTED") + disk(83), "mongot has not started"},
+	} {
+		got := parseMongotMetrics(c.metrics).Indexes["a"]
+		if got == nil {
+			got = &mongotIndexMetrics{}
+		}
+		if !strings.HasPrefix(got.Pending, c.want) || (c.want == "") != (got.Pending == "") {
+			t.Errorf("%s: %q, want %q", c.name, got.Pending, c.want)
+		}
 	}
 }
 

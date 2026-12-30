@@ -174,9 +174,10 @@ func deriveURI(seed, hosts string, opts ...string) string {
 // encodeUserinfo percent-encodes plain-text credentials for use in a URI.
 // QueryEscape turns spaces into '+', which userinfo does not decode.
 func encodeUserinfo(username, password string) string {
-	enc := func(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
-	return enc(username) + ":" + enc(password)
+	return escapeUserinfo(username) + ":" + escapeUserinfo(password)
 }
+
+func escapeUserinfo(s string) string { return strings.ReplaceAll(url.QueryEscape(s), "+", "%20") }
 
 // maskURI hides the password, for logging and display.
 func maskURI(uri string) string {

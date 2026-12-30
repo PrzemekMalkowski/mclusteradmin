@@ -27,10 +27,11 @@ import (
 	"strings"
 )
 
-const version = "0.3.8"
+const version = "0.3.9"
 
 var debugMode bool
 var viewOnly bool
+var needSignIn bool // with --tokens
 
 // The UI is compiled into the binary, so it runs from any directory.
 //
@@ -94,6 +95,8 @@ func renderPage(w io.Writer, report *embeddedReport) error {
 		"ConsoleCSS": console,
 		"Fzstd":      zstdDecoder,
 		"Report":     report,
+		"SignIn":     needSignIn && report == nil,
+		"Managed":    cluster != nil && report == nil,
 	})
 }
 
@@ -103,6 +106,7 @@ func newMux() *http.ServeMux {
 	mux.HandleFunc("GET /fonts/", handleFont)
 	mux.Handle("/static/", http.StripPrefix("/static/", http.FileServer(http.Dir("static"))))
 
+	mux.HandleFunc("/api/me", handleMe)
 	mux.HandleFunc("/api/ping", handlePing)
 	mux.HandleFunc("POST /api/session/seal", handleSessionSeal)
 	mux.HandleFunc("POST /api/session/open", handleSessionOpen)
@@ -171,7 +175,10 @@ func main() {
 	tlsEnabled := flag.Bool("tls", false, "Enable HTTPS with self-signed certificate")
 	certFile := flag.String("cert", "mca.crt", "Path to TLS certificate file")
 	keyFile := flag.String("key", "mca.key", "Path to TLS key file")
-	viewOnlyFlag := flag.Bool("view-only", false, "Disable all write/mutating operations (read-only mode)")
+	viewOnlyFlag := flag.Bool("view-only", false, "Disable all write/mutating operations (read-only mode). On by default with --connect")
+	connect := flag.String("connect", "", "Make the web UI for one cluster: its connection string, without a password. Needs --tokens")
+	passwordFile := flag.String("password-file", "", "With --connect: `file` with the password of the user")
+	tokens := flag.String("tokens", "", "Ask for a token before showing anything: `directory` with a file per person, named after them")
 	report := flag.Bool("report", false, "Write everything about a cluster to an HTML file instead of starting the web UI")
 	uri := flag.String("uri", "", "With --report: connection string of the cluster (default: $MONGODB_URI, which other users of this host cannot see)")
 	output := flag.String("output", "", "With --report: file to write, - for standard output (default: mclusteradmin-<host>-<time>.html)")
@@ -188,6 +195,9 @@ func main() {
 	viewOnly = *viewOnlyFlag || *report
 
 	if *report {
+		if *connect != "" || *passwordFile != "" || *tokens != "" {
+			log.Fatal("--connect, --password-file and --tokens are for the web UI: use --uri or MONGODB_URI with --report")
+		}
 		if flag.NArg() > 0 {
 			log.Fatal("--report takes no arguments, only flags: did you mean --uri?")
 		}
@@ -205,6 +215,31 @@ func main() {
 		log.Fatal("--uri and --output are for --report; connect in the web UI otherwise")
 	}
 	mux := maskOnRequest(newMux())
+
+	if *connect != "" {
+		if *tokens == "" {
+			log.Fatal("--connect needs --tokens, as everybody who can open the page would have access to the cluster")
+		}
+		var err error
+		if cluster, err = newFixedCluster(*connect, *passwordFile); err != nil {
+			log.Fatal(err)
+		}
+		chosen := false
+		flag.Visit(func(f *flag.Flag) { chosen = chosen || f.Name == "view-only" })
+		viewOnly = *viewOnlyFlag || !chosen
+	} else if *passwordFile != "" {
+		log.Fatal("--password-file is for --connect")
+	}
+	if *tokens != "" {
+		signIn, err := newSignIn(*tokens)
+		if err != nil {
+			log.Fatal(err)
+		}
+		needSignIn = true
+		mux = signIn.guard(mux)
+		fmt.Printf("🔑 Sign-in with the tokens of: %s\n", strings.Join(signIn.people(), ", "))
+	}
+	mux = ownPageOnly(mux)
 
 	addr := ":" + strings.TrimPrefix(*tcpPort, ":")
 

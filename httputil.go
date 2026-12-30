@@ -73,6 +73,9 @@ func readOnlyGuard(next http.HandlerFunc) http.HandlerFunc {
 			jsonErr(w, "Server is running in view-only mode — write operations are disabled", http.StatusForbidden)
 			return
 		}
+		if person := personOf(r); person != "" {
+			log.Printf("%s: %s on %.200q", person, r.URL.Path, hostFromURI(formURI(r))) // quoted, or line breaks could forge entries
+		}
 		next(w, r)
 	}
 }

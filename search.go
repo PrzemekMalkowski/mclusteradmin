@@ -359,6 +359,7 @@ type mongotIndexMetrics struct {
 	LagMs   float64 `json:"lagMs"`
 	Queries float64 `json:"queries"`
 	Failed  float64 `json:"failed"`
+	Pending string  `json:"pending,omitempty"` // why a build of it has not started, if one waits
 }
 
 type mongotCommandMetrics struct {
@@ -468,6 +469,50 @@ type mongotMetrics struct {
 	Search       mongotCommandMetrics           `json:"search"`
 	VectorSearch mongotCommandMetrics           `json:"vectorSearch"`
 	Indexes      map[string]*mongotIndexMetrics `json:"indexes"` // by index id
+
+	noSync   bool    // it replicates nothing
+	building float64 // builds running
+	queued   float64 // builds waiting for one of those to end
+}
+
+// The disk use in percent at which mongot pauses and resumes. These are the
+// defaults: it does not tell what advancedConfigs.diskMonitor in mongot.yml sets.
+const (
+	pauseBuildsAt    = 85
+	resumeBuildsAt   = 80
+	pauseIndexingAt  = 90
+	resumeIndexingAt = 85
+)
+
+// whyPending tells why mongot has not started to build an index, given how many
+// attempts failed. mongot reports such an index as PENDING without a reason, so
+// this is a conclusion from its metrics. That it paused builds, it only logs.
+func (m *mongotMetrics) whyPending(failures float64) string {
+	used := 0.0
+	if m.DiskTotal > 0 {
+		used = (1 - m.DiskFree/m.DiskTotal) * 100
+	}
+	switch {
+	case m.noSync && used > pauseIndexingAt:
+		return fmt.Sprintf("All indexing is paused, as the disk is %.1f%% full. By default mongot stops above %d%% and goes on below %d%%.",
+			used, pauseIndexingAt, resumeIndexingAt)
+	case m.noSync && used > resumeIndexingAt:
+		return fmt.Sprintf("mongot replicates nothing. Either it has no server to sync from, or it paused when the disk was more than %d%% full; it then goes on below %d%%, and is at %.1f%%.",
+			pauseIndexingAt, resumeIndexingAt, used)
+	case m.noSync:
+		return "mongot has no server to sync from. It needs a mongod that fits syncSource.replicationReader in mongot.yml and, in a sharded cluster, a mongos."
+	case failures > 0 && used > resumeBuildsAt, m.queued == 0 && used > pauseBuildsAt:
+		return fmt.Sprintf("Probably paused, as the disk is %.1f%% full. By default mongot starts no builds from %d%% on until it is below %d%%, or is restarted below %d%%.",
+			used, pauseBuildsAt, resumeBuildsAt, pauseBuildsAt)
+	case m.queued > 0 && m.building > 0:
+		return fmt.Sprintf("Waiting for its turn: %.0f running, %.0f queued. By default mongot runs up to 2 builds at once (numConcurrentInitialSyncs in mongot.yml).",
+			m.building, m.queued)
+	case m.queued > 0:
+		return "Queued, but mongot runs no builds. If this lasts, check pauseAllInitialSyncs in mongot.yml."
+	case failures > 0:
+		return fmt.Sprintf("Failed attempts to build it: %.0f. mongot keeps trying; only its log has the reason.", failures)
+	}
+	return "mongot has not started to build it. If this lasts longer than a minute, its log may tell why."
 }
 
 var (
@@ -479,6 +524,9 @@ var (
 // Prometheus metrics. It returns nil if there are no mongot metrics.
 func parseMongotMetrics(text string) *mongotMetrics {
 	var m *mongotMetrics
+	// A new version of an index is built next to the current one, and either can
+	// be the one that waits: these are by generation, not by index.
+	waiting, failures := map[string]string{}, map[string]float64{}
 	for _, line := range strings.Split(text, "\n") {
 		f := metricLine.FindStringSubmatch(line)
 		if f == nil {
@@ -530,6 +578,24 @@ func parseMongotMetrics(text string) *mongotMetrics {
 			m.VectorSearch.Seconds = v
 		case "command_vectorSearchCommandFailure_total":
 			m.VectorSearch.Failed = v
+		case "replication_mongodb_manager": // the other types only stand in for it
+			if label("type") != "normal" && v > 0 {
+				m.noSync = true
+			}
+		case "initialsync_queue_queuedSyncs": // generated embeddings have a queue of their own
+			if label("replicationType") != "AUTO_EMBEDDING" {
+				m.queued += v
+			}
+		case "initialsync_dispatcher_inProgressSyncs":
+			if label("replicationType") != "AUTO_EMBEDDING" {
+				m.building += v
+			}
+		case "index_stats_indexStatusCode": // one line per status, 1 for the current one
+			if st := label("status"); v == 1 && (st == "UNKNOWN" || st == "NOT_STARTED") {
+				waiting[label("generationId_logString")] = label("indexId_logString")
+			}
+		case "index_stats_indexing_initialSyncExceptions_total":
+			failures[label("generationId_logString")] = v
 		case "index_stats_numLuceneDocs", "index_stats_indexSizeBytes", "index_stats_requiredMemoryBytes",
 			"index_stats_indexing_replicationLagMs", "index_stats_query_totalQueries_total", "index_stats_query_failedQueries_total":
 			id := label("indexId_logString")
@@ -555,6 +621,12 @@ func parseMongotMetrics(text string) *mongotMetrics {
 				ix.Failed += v
 			}
 		}
+	}
+	for generation, id := range waiting {
+		if m.Indexes[id] == nil {
+			m.Indexes[id] = &mongotIndexMetrics{}
+		}
+		m.Indexes[id].Pending = m.whyPending(failures[generation])
 	}
 	return m
 }

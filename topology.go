@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -34,14 +35,36 @@ import (
 
 // NodeInfo describes one addressable group in the cluster.
 type NodeInfo struct {
-	ID   string `json:"id"`   // human label: "shard01", "configsvr", "mongos-0"
+	ID   string `json:"id"`   // human label: "shard01", "configsvr", "mongos-0", or the name of a mongos whose URI has only its IP
 	Role string `json:"role"` // "shard" | "configsvr" | "mongos"
 	URI  string `json:"uri"`  // connection URI
 }
 
-// probeMongosReachable attempts a connect + ping with a hard deadline.
+// mongosCandidate is an entry of config.mongos.
+type mongosCandidate struct {
+	id   string // "mongos-0", used where the address shows the hostname or nothing tells it
+	host string // "hostname:port", the _id of the entry
+	up   bool   // the hostname can be reached from here
+}
+
+// mongosAddress is an address at which a mongos answered.
+type mongosAddress struct {
+	uri, port string
+	name      string // "hostname:port" as the mongos knows itself, "" if it did not tell
+}
+
+// probeMongos looks for a mongos at uri, with a hard deadline. It returns the
+// name of that mongos as config.mongos has it, or "" if the login may not read it.
 // It never touches the shared client cache — it is fire-and-forget probing only.
-func probeMongosReachable(uri string, timeout time.Duration) bool {
+func probeMongos(uri string, timeout time.Duration) (name string, ok bool) {
+	if cluster != nil {
+		// Unchecked, as this is to find out about hosts the cluster has told of.
+		real, err := cluster.resolve(uri, false)
+		if err != nil {
+			return "", false
+		}
+		uri = real
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	opts := options.Client().
@@ -50,10 +73,71 @@ func probeMongosReachable(uri string, timeout time.Duration) bool {
 		SetConnectTimeout(timeout)
 	c, err := mongo.Connect(opts)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer func() { _ = c.Disconnect(context.Background()) }()
-	return c.Ping(ctx, nil) == nil
+
+	// The legacy name of hello, as servers older than 4.4.2 know no other.
+	var hello struct {
+		Msg string `bson:"msg"`
+	}
+	admin := c.Database("admin")
+	if admin.RunCommand(ctx, bson.D{{Key: "isMaster", Value: 1}}).Decode(&hello) != nil || hello.Msg != "isdbgrid" {
+		return "", false
+	}
+	var info struct {
+		System struct {
+			Hostname string `bson:"hostname"`
+		} `bson:"system"`
+	}
+	if admin.RunCommand(ctx, bson.D{{Key: "hostInfo", Value: 1}}).Decode(&info) != nil || info.System.Hostname == "" {
+		return "", true
+	}
+	name = info.System.Hostname
+	if !strings.Contains(name, ":") {
+		name += ":27017" // left out by the server when it is the default
+	}
+	return name, true
+}
+
+// nameMongos pairs the addresses at which a mongos was found with the entries of
+// config.mongos that cannot be reached by hostname. A mongos that tells its name
+// is listed under it, which in Kubernetes is the name of its pod. One that does
+// not could be any of the entries with its port, so it only gets a number.
+func nameMongos(candidates []mongosCandidate, found []mongosAddress) []NodeInfo {
+	hostname := func(host string) string { return strings.TrimSuffix(host, ":"+extractPort(host)) }
+	index, sameHost := map[string]int{}, map[string]int{}
+	taken := make([]bool, len(candidates))
+	for i, c := range candidates {
+		index[c.host], taken[i] = i, c.up
+		sameHost[hostname(c.host)]++
+	}
+	nodes := make([]NodeInfo, len(candidates))
+	var unnamed []mongosAddress
+	for _, f := range found {
+		i, ok := index[f.name]
+		if !ok {
+			unnamed = append(unnamed, f)
+			continue
+		}
+		if taken[i] {
+			continue
+		}
+		id := f.name
+		if sameHost[hostname(id)] == 1 {
+			id = hostname(id)
+		}
+		taken[i], nodes[i] = true, NodeInfo{ID: id, Role: "mongos", URI: f.uri}
+	}
+	for _, f := range unnamed {
+		for i, c := range candidates {
+			if !taken[i] && extractPort(c.host) == f.port {
+				taken[i], nodes[i] = true, NodeInfo{ID: c.id, Role: "mongos", URI: f.uri}
+				break
+			}
+		}
+	}
+	return slices.DeleteFunc(nodes, func(n NodeInfo) bool { return n.URI == "" })
 }
 
 // discoverMongosIPs runs a $currentOp aggregation on the config-server primary
@@ -68,7 +152,8 @@ func discoverMongosIPs(cfgURI string) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	// The TaskExecutorPool connections are the internal mongos → configsvr links.
+	// Every connection that a mongos or mongod opened to another server. Not only
+	// those of a TaskExecutorPool, as a mongos has none before it needs one.
 	pipeline := mongo.Pipeline{
 		{
 			{Key: "$currentOp", Value: bson.D{
@@ -79,7 +164,7 @@ func discoverMongosIPs(cfgURI string) ([]string, error) {
 		{
 			{Key: "$match", Value: bson.D{
 				{Key: "clientMetadata.driver.name", Value: bson.Regex{
-					Pattern: `^NetworkInterfaceTL-TaskExecutorPool`,
+					Pattern: `^NetworkInterfaceTL`,
 					Options: "",
 				}},
 			}},
@@ -120,6 +205,7 @@ func discoverMongosIPs(cfgURI string) ([]string, error) {
 			}
 		}
 	}
+	slices.Sort(ips)
 	return ips, cursor.Err()
 }
 
@@ -164,6 +250,7 @@ func discoverTopology(mongosURI string) ([]NodeInfo, error) {
 		if name, _ := splitRSHost(host); name != "" {
 			shardSets[name] = true
 		}
+		trustHosts(host)
 		nodes = append(nodes, NodeInfo{ID: id, Role: "shard", URI: rsURI(mongosURI, host)})
 	}
 
@@ -198,6 +285,7 @@ func discoverTopology(mongosURI string) ([]NodeInfo, error) {
 	cfgURI := ""
 	if cfgHost != "" {
 		cfgURI = rsURI(mongosURI, cfgHost)
+		trustHosts(cfgHost)
 	}
 	// MongoDB 8.0+ can run the config servers as a shard ("config shard"); that
 	// replica set is already in the list and must not be counted twice.
@@ -213,14 +301,12 @@ func discoverTopology(mongosURI string) ([]NodeInfo, error) {
 	// that fail, fall back to IP-address discovery via a $currentOp aggregation
 	// executed on the config-server primary.
 
-	type mongosCandidate struct {
-		id   string
-		host string // "hostname:port" as stored in config.mongos._id
-	}
 	var candidates []mongosCandidate
 
+	// Sorted, or the numbers would change from one look to the next.
 	if mRes, err2 := runCmd(mongosURI, "config", bson.D{
 		{Key: "find", Value: "mongos"},
+		{Key: "sort", Value: bson.D{{Key: "_id", Value: 1}}},
 		{Key: "limit", Value: 50},
 	}); err2 == nil {
 		if cursor := toMap(mRes["cursor"]); cursor != nil {
@@ -239,51 +325,31 @@ func discoverTopology(mongosURI string) ([]NodeInfo, error) {
 	}
 
 	// Probe all candidate mongos concurrently with a 1-second deadline.
-	type probeResult struct {
-		candidate mongosCandidate
-		reachable bool
-	}
-	probeResults := make([]probeResult, len(candidates))
 	var probeWG sync.WaitGroup
-	for i, cand := range candidates {
+	for i := range candidates {
 		probeWG.Add(1)
-		go func(i int, cand mongosCandidate) {
+		go func(cand *mongosCandidate) {
 			defer probeWG.Done()
-			probeURI := deriveURI(mongosURI, cand.host)
-			ok := probeMongosReachable(probeURI, 1*time.Second)
-			if !ok {
+			if _, cand.up = probeMongos(deriveURI(mongosURI, cand.host), 1*time.Second); !cand.up {
 				debugLog("mongos %s unreachable via hostname — will attempt IP fallback", cand.host)
 			}
-			probeResults[i] = probeResult{candidate: cand, reachable: ok}
-		}(i, cand)
+		}(&candidates[i])
 	}
 	probeWG.Wait()
 
-	// Partition into reachable (add immediately) and failed (need IP fallback).
-	var failedCandidates []mongosCandidate
-	failedPortSet := map[string]bool{}
+	// Add those that answered, and note the ports of the others for the fallback.
 	var failedPorts []string
-
-	for _, pr := range probeResults {
-		if pr.reachable {
-			nodes = append(nodes, NodeInfo{
-				ID:   pr.candidate.id,
-				Role: "mongos",
-				URI:  deriveURI(mongosURI, pr.candidate.host),
-			})
-		} else {
-			failedCandidates = append(failedCandidates, pr.candidate)
-			p := extractPort(pr.candidate.host)
-			if !failedPortSet[p] {
-				failedPortSet[p] = true
-				failedPorts = append(failedPorts, p)
-			}
+	for _, cand := range candidates {
+		if cand.up {
+			nodes = append(nodes, NodeInfo{ID: cand.id, Role: "mongos", URI: deriveURI(mongosURI, cand.host)})
+		} else if p := extractPort(cand.host); !slices.Contains(failedPorts, p) {
+			failedPorts = append(failedPorts, p)
 		}
 	}
 
 	// IP-fallback: if any hostname was unreachable AND we have the config-server
 	// URI, ask the config primary which IPs are currently connected as mongos.
-	if len(failedCandidates) > 0 && cfgURI != "" {
+	if len(failedPorts) > 0 && cfgURI != "" {
 		fallbackIPs, ipErr := discoverMongosIPs(cfgURI)
 		if ipErr != nil {
 			debugLog("mongos IP fallback aggregation error: %v", ipErr)
@@ -292,45 +358,39 @@ func discoverTopology(mongosURI string) ([]NodeInfo, error) {
 		}
 
 		// Try every discovered IP with every port of the failed set: several
-		// mongos may share one host. Each IP:port that answers stands in for
-		// one failed entry with the same port, which keeps the IDs stable.
-		type probe struct{ uri, port string }
-		var probes []probe
+		// mongos may share one host.
+		var probes []mongosAddress
 		for _, ip := range fallbackIPs {
 			for _, port := range failedPorts {
-				probes = append(probes, probe{deriveURI(mongosURI, ip+":"+port), port})
+				probes = append(probes, mongosAddress{uri: deriveURI(mongosURI, ip+":"+port), port: port})
 			}
 		}
 		up := make([]bool, len(probes))
 		var wg sync.WaitGroup
-		for i, p := range probes {
+		for i := range probes {
 			wg.Add(1)
-			go func(i int, uri string) {
+			go func(i int) {
 				defer wg.Done()
-				up[i] = probeMongosReachable(uri, 1*time.Second)
-			}(i, p.uri)
+				probes[i].name, up[i] = probeMongos(probes[i].uri, 2*time.Second)
+			}(i)
 		}
 		wg.Wait()
 
-		used := make([]bool, len(failedCandidates))
+		var found []mongosAddress
 		for i, p := range probes {
-			if !up[i] {
-				continue
-			}
-			for j, cand := range failedCandidates {
-				if !used[j] && extractPort(cand.host) == p.port {
-					used[j] = true
-					debugLog("mongos IP fallback: %s stands in for %s (id=%s)", maskURI(p.uri), cand.host, cand.id)
-					nodes = append(nodes, NodeInfo{ID: cand.id, Role: "mongos", URI: p.uri})
-					break
-				}
+			if up[i] {
+				debugLog("mongos IP fallback: %s is %q", maskURI(p.uri), p.name)
+				found = append(found, p)
 			}
 		}
+		nodes = append(nodes, nameMongos(candidates, found)...)
 	}
 
 	// Pre-connect all RS URIs in background
 	for _, n := range nodes {
-		if n.Role != "mongos" {
+		if n.Role == "mongos" {
+			trustHosts(hostFromURI(n.URI))
+		} else {
 			go func(u string) { _, _ = getClient(u) }(n.URI)
 		}
 	}
@@ -401,6 +461,7 @@ func handleRsMembers(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				return
 			}
+			trustMembers(res)
 			rsName, _ := res["set"].(string)
 			for _, m := range toSlice(res["members"]) {
 				mm := toMap(m)
